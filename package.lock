@@ -13,7 +13,6 @@
       },
       {
         "kind": "peerDependency",
-        "isAutoPeer": true,
         "packageLocal": true,
         "spec": "@elements/ui@>=0.29.0",
         "uri": "local://@elements/ui"

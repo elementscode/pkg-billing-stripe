@@ -4,6 +4,7 @@
   package: {
     peerDependencies: {
       "@elements/app": ">=0.34.0",
+      "@elements/ui": ">=0.29.0",
     },
     local: ["@elements/*"],
     dependencies: {
@@ -21,6 +22,7 @@
     exports: {
       ".": "./src/index.ts",
       "./models": "./src/models.ts",
+      "./templates/*": "./src/templates/*/index.ehtml",
       "./router": "./src/router.ts",
     },
   },

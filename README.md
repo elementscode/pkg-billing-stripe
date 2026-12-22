@@ -77,6 +77,7 @@ Every function has the `@server` build tag and returns a promise, except
 | `verifySignature(payload, header, secret, now?)` | Whether a `Stripe-Signature` header signs the payload with the secret, within five minutes of `now`. |
 | `signPayload(payload, secret, at?)` | The `Stripe-Signature` header Stripe would send for a payload. For tests. |
 | `ImportStripeHistoryJob` | A job whose `run()` calls `importHistory()`. |
+| `importNow()` | The `@rpc` form of `importHistory()`, for a button on a page. It calls billing's `authorize` first, so the access rule the app gave billing covers it. |
 
 ### checkout
 
@@ -164,3 +165,18 @@ the same `db.tx()` as its rows, so when the handler throws, the route answers
 `src/test.ts` answers every Stripe request from recorded response objects. It
 checks signature verification, each webhook event, a duplicate event,
 `importHistory` over two pages of charges with one 429 answer, and `checkout`.
+
+## The `StripeImport` template
+
+`@elements/billing-stripe/templates/stripe-import` exports `StripeImport`, a
+button that calls `importNow()` and then lists what it added. An app puts it
+on a setup or settings page:
+
+```ehtml
+import { StripeImport } from "@elements/billing-stripe/templates/stripe-import";
+
+<StripeImport />
+```
+
+Its attributes are `label`, `disabled` and `onImported`, a function called
+with the counts.

@@ -1,0 +1,60 @@
+import { Alert, AlertDescription, AlertTitle } from "@elements/ui/alert";
+import { Button } from "@elements/ui/button";
+import { ImportCounts } from "../../models";
+import { importNow } from "../../rpc";
+
+interface ImportState {
+  importing: boolean;
+  counts: ImportCounts | null;
+  error: string;
+}
+
+async function run(state: ImportState, onImported?: (counts: ImportCounts) => void): Promise<void> {
+  state.importing = true;
+  state.error = "";
+  state.counts = null;
+
+  try {
+    state.counts = await importNow();
+
+    if (onImported) {
+      onImported(state.counts);
+    }
+  } catch (error) {
+    state.error = (error as Error).message;
+  }
+
+  state.importing = false;
+}
+
+function summary(counts: ImportCounts): string {
+  return `Added ${counts.payments} payments, ${counts.refunds} refunds, ${counts.payouts} payouts, ${counts.customers} customers and ${counts.subscriptions} subscriptions.`;
+}
+
+/**
+ * A button that imports the account's history from Stripe and then says what
+ * it added. It can be pressed again at any time: a record billing already
+ * has is not added twice. `onImported` is called with the counts.
+ */
+<StripeImport (
+  label: string = "Import from Stripe",
+  disabled: boolean = false,
+  onImported?: (counts: ImportCounts) => void,
+  private state: ImportState = { importing: false, counts: null, error: "" },
+)>
+  <div class="stack is-sm billing-stripe-import">
+    <Alert e:if={state.error !== ""} variant="danger">
+      <AlertTitle>The Stripe import failed</AlertTitle>
+      <AlertDescription>{state.error}</AlertDescription>
+    </Alert>
+    <Alert e:if={state.counts !== null} variant="success">
+      <AlertTitle>Stripe import finished</AlertTitle>
+      <AlertDescription>{state.counts ? summary(state.counts) : ""}</AlertDescription>
+    </Alert>
+    <div>
+      <Button variant="primary" loading={state.importing} {disabled} onclick={() => run(state, onImported)}>
+        {label}
+      </Button>
+    </div>
+  </div>
+</StripeImport>
