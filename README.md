@@ -72,8 +72,8 @@ Every function has the `@server` build tag and returns a promise, except
 |---|---|
 | `checkout(request)` | Creates a Checkout Session for the price and the customer of a billing `CheckoutRequest` and returns its URL. Pass it to billing as the `checkout` hook. |
 | `importHistory(options?)` | Reads the account's history from Stripe and records it in billing. Returns the number of records it added, by kind. |
-| `handleEvent(event)` | Handles one Stripe event that is already verified. Returns false for an event handled before. |
-| `receiveWebhook(payload, signature)` | Verifies the signature of a webhook body and handles the event. Returns false when the signature is not valid. |
+| `handleEvent(event)` | Writes the records of one Stripe event whose signature was verified to billing. Returns false, and writes no row, for an event id it has seen before. |
+| `receiveWebhook(payload, signature)` | Verifies the signature of a webhook body, then calls `handleEvent` with the event in the body. Returns false when the signature is not valid. |
 | `verifySignature(payload, header, secret, now?)` | Whether a `Stripe-Signature` header signs the payload with the secret, within five minutes of `now`. |
 | `signPayload(payload, secret, at?)` | The `Stripe-Signature` header Stripe would send for a payload. For tests. |
 | `ImportStripeHistoryJob` | A job whose `run()` calls `importHistory()`. |
