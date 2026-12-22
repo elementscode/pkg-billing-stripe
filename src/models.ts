@@ -38,15 +38,23 @@ export interface StripePrice {
   recurring: { interval: string } | null;
 }
 
+/**
+ * start_date, trial_end, ended_at and the other times are Unix seconds.
+ * trial_end is null with no trial, and ended_at is null until the
+ * subscription has ended. An item of a metered price has no quantity.
+ */
 export interface StripeSubscription {
   id: string;
   created: number;
   customer: string;
   status: string;
+  start_date: number | null;
+  trial_end: number | null;
   current_period_end: number | null;
   canceled_at: number | null;
+  ended_at: number | null;
   metadata?: Record<string, string>;
-  items: { data: { price: StripePrice }[] };
+  items: { data: { price: StripePrice; quantity?: number }[] };
 }
 
 export interface StripeBalanceTransaction {

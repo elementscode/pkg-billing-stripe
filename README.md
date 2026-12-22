@@ -126,6 +126,21 @@ reads each charge with its balance transaction, so each payment has
 charge that succeeded becomes a payment, and only a payout whose status is
 `paid` becomes a payout.
 
+The webhook and `importHistory` write a subscription the same way. These
+fields of Stripe's subscription go to billing's:
+
+| Stripe | billing | |
+|---|---|---|
+| `start_date` | `startedAt` | Unix seconds become a time. With a trial, Stripe's start is the start of the trial. |
+| `trial_end` | `trialEnd` | Null with no trial. |
+| `items.data[0].quantity` | `quantity` | The quantity of the first item. An item with no quantity leaves billing's value as it is, which is 1 on a new row. |
+| `canceled_at` | `canceledAt` | When the cancellation was requested. |
+| `ended_at` | `endedAt` | When the subscription ended. Null until then. |
+
+A subscription billing already has is written again on each import with what
+Stripe has now, so one import fills these fields on the subscriptions that
+were recorded before billing had them.
+
 `importHistory` can run again at any time. A record that billing already has
 is not recorded again and calls no hook. It sends only `GET` requests, so a
 restricted key with read access to customers, products, prices, subscriptions,
@@ -161,7 +176,7 @@ with these events:
 | `invoice.paid` | The invoice's subscription, and its charge as a payment with the invoice's tax. |
 | `charge.succeeded` | The charge as a payment, with its fee and net from the balance transaction. |
 | `charge.refunded` | Each refund of the charge, and the payment's status. |
-| `customer.subscription.created`, `customer.subscription.updated`, `customer.subscription.deleted` | The subscription with its status, period end and cancel time. |
+| `customer.subscription.created`, `customer.subscription.updated`, `customer.subscription.deleted` | The subscription with its status, period end, cancel time, start, trial end, quantity and end. |
 | `payout.paid` | The payout. |
 
 The handler reads the object each event names from Stripe again before it

@@ -46,10 +46,25 @@ const SUBSCRIPTION = {
   created: 1700000300,
   customer: "cus_A1",
   status: "active",
+  start_date: 1700000300,
+  trial_end: null,
   current_period_end: 1702592300,
   canceled_at: null,
+  ended_at: null,
   metadata: {},
-  items: { data: [{ price: PRICE }] },
+  items: { data: [{ price: PRICE, quantity: 1 }] },
+};
+
+/* A subscription for two that began with a fourteen day trial, was canceled
+   at the end of its period, and ended twenty days after the request. */
+const SUBSCRIPTION_FOR_TWO = {
+  ...SUBSCRIPTION,
+  id: "sub_S2",
+  status: "canceled",
+  trial_end: 1701209900,
+  canceled_at: 1702000000,
+  ended_at: 1703728000,
+  items: { data: [{ price: PRICE, quantity: 2 }] },
 };
 
 const INVOICE = { id: "in_I1", charge: "ch_C1", subscription: "sub_S1", tax: 400, number: "INV-0001" };
@@ -342,7 +357,7 @@ test("billing-stripe", () => {
     });
 
     test("customer.subscription events keep one row and report each change", async () => {
-      const canceled = { ...SUBSCRIPTION, status: "canceled", canceled_at: 1701000000 };
+      const canceled = { ...SUBSCRIPTION, status: "canceled", canceled_at: 1701000000, ended_at: 1701000000 };
 
       const { changed } = setUp({
         ...BY_ID,
@@ -360,6 +375,40 @@ test("billing-stripe", () => {
       equal(changed.map((each) => each.status), ["active", "past_due", "canceled"]);
       equal(listSubscriptions().length, 1);
       equal(listSubscriptions()[0].canceledAt?.getTime(), 1701000000000);
+    });
+
+    test("a subscription event writes the start, trial end, quantity and end that Stripe has", async () => {
+      setUp({
+        ...BY_ID,
+        "GET /v1/subscriptions/sub_S1": [
+          { body: SUBSCRIPTION },
+          { body: { ...SUBSCRIPTION, items: { data: [{ price: PRICE, quantity: 3 }] } } },
+        ],
+        "GET /v1/subscriptions/sub_S2": { body: SUBSCRIPTION_FOR_TWO },
+      });
+
+      await handleEvent(event("evt_1", "customer.subscription.created", "sub_S1"));
+
+      const plain = findSubscriptionByVendorId("stripe", "sub_S1");
+
+      equal(plain?.startedAt?.getTime(), 1700000300000);
+      equal(plain?.trialEnd, null);
+      equal(plain?.quantity, 1);
+      equal(plain?.endedAt, null);
+
+      await handleEvent(event("evt_2", "customer.subscription.updated", "sub_S1"));
+
+      equal(findSubscriptionByVendorId("stripe", "sub_S1")?.quantity, 3);
+
+      await handleEvent(event("evt_3", "customer.subscription.deleted", "sub_S2"));
+
+      const forTwo = findSubscriptionByVendorId("stripe", "sub_S2");
+
+      equal(forTwo?.startedAt?.getTime(), 1700000300000);
+      equal(forTwo?.trialEnd?.getTime(), 1701209900000);
+      equal(forTwo?.quantity, 2);
+      equal(forTwo?.canceledAt?.getTime(), 1702000000000);
+      equal(forTwo?.endedAt?.getTime(), 1703728000000);
     });
 
     test("payout.paid records the payout with its arrival day", async () => {
@@ -457,6 +506,25 @@ test("billing-stripe", () => {
       equal(listCustomers()[0].payments, 2);
       equal(findPaymentByVendorId("stripe", "ch_C2")?.status, "refunded");
       equal(findPaymentByVendorId("stripe", "ch_C3"), undefined);
+    });
+
+    test("records each subscription's start, trial end, quantity and end", async () => {
+      setUp({ ...history(), "GET /v1/subscriptions": list([SUBSCRIPTION_FOR_TWO, SUBSCRIPTION]) });
+
+      equal((await importHistory()).subscriptions, 2);
+
+      const plain = findSubscriptionByVendorId("stripe", "sub_S1");
+      const forTwo = findSubscriptionByVendorId("stripe", "sub_S2");
+
+      equal(plain?.startedAt?.getTime(), 1700000300000);
+      equal(plain?.trialEnd, null);
+      equal(plain?.quantity, 1);
+      equal(plain?.endedAt, null);
+      equal(forTwo?.startedAt?.getTime(), 1700000300000);
+      equal(forTwo?.trialEnd?.getTime(), 1701209900000);
+      equal(forTwo?.quantity, 2);
+      equal(forTwo?.canceledAt?.getTime(), 1702000000000);
+      equal(forTwo?.endedAt?.getTime(), 1703728000000);
     });
 
     test("run again, it records nothing and calls no hook", async () => {

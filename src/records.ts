@@ -179,7 +179,8 @@ export async function savePrice(price: StripePrice): Promise<boolean> {
 export async function saveSubscription(subscription: StripeSubscription): Promise<boolean> {
   const known = findSubscriptionByVendorId(VENDOR, subscription.id);
   const customer = await customerFor(subscription.customer);
-  const stripePrice = subscription.items.data[0]?.price;
+  const item = subscription.items.data[0];
+  const stripePrice = item?.price;
   let price = priceWithId(subscription.metadata?.billingPriceId);
 
   if (!price && stripePrice) {
@@ -195,6 +196,10 @@ export async function saveSubscription(subscription: StripeSubscription): Promis
     status: subscription.status,
     currentPeriodEnd: toDateOrNull(subscription.current_period_end),
     canceledAt: toDateOrNull(subscription.canceled_at),
+    startedAt: toDateOrNull(subscription.start_date),
+    trialEnd: toDateOrNull(subscription.trial_end),
+    quantity: item?.quantity,
+    endedAt: toDateOrNull(subscription.ended_at),
   });
 
   return !known;
