@@ -8,9 +8,7 @@
         "uri": "local://@elements/app"
       },
       {
-        "kind": "peerDependency",
-        "packageLocal": true,
-        "spec": "@elements/billing@>=0.1.0",
+        "spec": "@elements/billing@local",
         "uri": "local://@elements/billing"
       },
       {

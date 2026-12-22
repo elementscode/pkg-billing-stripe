@@ -1,16 +1,15 @@
 {
   name: "@elements/billing-stripe",
   version: "0.1.0",
-
   package: {
     peerDependencies: {
       "@elements/app": ">=0.34.0",
-      "@elements/billing": ">=0.1.0",
     },
-
     local: ["@elements/*"],
+    dependencies: {
+      "@elements/billing": "local"
+    },
   },
-
   resolve: {
     imports: {
       "#config": "./config.jsoc",
@@ -19,17 +18,11 @@
         default: "crypto",
       },
     },
-
     exports: {
       ".": "./src/index.ts",
       "./models": "./src/models.ts",
-      "./router": {
-        browser: "./src/empty.browser.ts",
-        default: "./src/router.ts",
-      },
     },
   },
-
   database: {
     name: "billingstripe",
     host: env("DB_HOST", "127.0.0.1"),

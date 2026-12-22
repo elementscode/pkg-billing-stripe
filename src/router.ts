@@ -4,7 +4,7 @@ import webhook from "./pages/webhook";
 /**
  * The Stripe webhook. The app mounts it at the path it passed to configure:
  *
- *   app.route("/billing/stripe/*", billingStripeRouter);
+ *   app.route("/billing/stripe/*", billingStripe.router);
  *
  * @server
  */
