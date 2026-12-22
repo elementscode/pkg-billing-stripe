@@ -21,6 +21,7 @@
     exports: {
       ".": "./src/index.ts",
       "./models": "./src/models.ts",
+      "./router": "./src/router.ts",
     },
   },
   database: {

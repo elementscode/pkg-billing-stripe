@@ -5,4 +5,3 @@ export { importHistory } from "./import";
 export { ImportStripeHistoryJob } from "./jobs/import-history";
 export { signPayload, verifySignature } from "./signature";
 export { handleEvent, receiveWebhook } from "./webhook";
-export { router } from "./router";
