@@ -14,7 +14,6 @@ worker and tests. The routes go in `index.ts`.
 ```ts
 import * as billing from "@elements/billing";
 import * as billingStripe from "@elements/billing-stripe";
-import { router as billingRouter } from "@elements/billing/router";
 import { router as billingStripeRouter } from "@elements/billing-stripe/router";
 
 billingStripe.configure(config.billingStripe);
@@ -36,11 +35,12 @@ billing.configure(config.billing, {
 });
 
 app.route("/billing/stripe/*", billingStripeRouter);
-app.route("/billing/*", billingRouter);
 ```
 
-Routes match in the order they are registered, so the Stripe router is
-registered before billing's router when its path starts with billing's path.
+The router has one route, `POST /webhook`, which Stripe posts events to. The
+package has no HTML page. The `StripeImport` button is a template, exported
+as `@elements/billing-stripe/templates/stripe-import`, that an app puts in a
+page of its own.
 
 ```jsoc config.jsoc
 billingStripe: {
