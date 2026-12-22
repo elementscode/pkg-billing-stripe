@@ -1,0 +1,166 @@
+# @elements/billing-stripe
+
+Stripe for `@elements/billing`. The package creates Stripe Checkout Sessions,
+receives Stripe's webhook events and imports an account's history. It calls
+the Stripe REST API with `fetch` and has no tables: it writes billing's tables
+by calling the functions `@elements/billing` exports, with `stripe` as the
+`vendor` of every row. Install `@elements/billing` first.
+
+## The `index.ts` edits
+
+```ts
+import * as billing from "@elements/billing";
+import * as billingStripe from "@elements/billing-stripe";
+import { router as billingRouter } from "@elements/billing/router";
+import { router as billingStripeRouter } from "@elements/billing-stripe/router";
+
+billingStripe.configure(config.billingStripe);
+
+billing.configure(config.billing, {
+  authorize: () => {
+    requireFinance();
+  },
+
+  checkout: billingStripe.checkout,
+});
+
+app.route("/billing/stripe/*", billingStripeRouter);
+app.route("/billing/*", billingRouter);
+```
+
+Routes match in the order they are registered, so the Stripe router is
+registered before billing's router when its path starts with billing's path.
+
+```jsoc config.jsoc
+billingStripe: {
+  secretKey: env("STRIPE_SECRET_KEY", ""),
+  webhookSecret: env("STRIPE_WEBHOOK_SECRET", ""),
+},
+```
+
+## configure
+
+```ts
+function configure(opts?: Partial<StripeOptions>, hooks?: StripeHooks): void;
+
+interface StripeOptions {
+  secretKey: string;      // a Stripe secret key or restricted key
+  webhookSecret?: string; // the signing secret of the webhook endpoint, "whsec_..."
+  path?: string;          // where the app mounts the router, "/billing/stripe" by default
+  appUrl?: string;        // where a buyer returns after a checkout, getAppUrl() by default
+}
+
+interface StripeHooks {
+  fetch?: (url: string, request: StripeRequest) => Promise<StripeResponse>;
+}
+```
+
+- The package sends `secretKey` to Stripe in the `Authorization` header of
+  each request. It does not log the key and does not put the key in an error
+  message.
+- `fetch` replaces the global `fetch` for every request to Stripe. The
+  package's tests pass a function that answers with recorded responses.
+- Every request names Stripe API version `2024-06-20`, so the responses have
+  the same fields whatever the account's default version is.
+
+## Functions
+
+Every function has the `@server` build tag and returns a promise, except
+`signPayload` and `verifySignature`.
+
+| Function | Result |
+|---|---|
+| `checkout(request)` | Creates a Checkout Session for the price and the customer of a billing `CheckoutRequest` and returns its URL. Pass it to billing as the `checkout` hook. |
+| `importHistory(options?)` | Reads the account's history from Stripe and records it in billing. Returns the number of records it added, by kind. |
+| `handleEvent(event)` | Handles one Stripe event that is already verified. Returns false for an event handled before. |
+| `receiveWebhook(payload, signature)` | Verifies the signature of a webhook body and handles the event. Returns false when the signature is not valid. |
+| `verifySignature(payload, header, secret, now?)` | Whether a `Stripe-Signature` header signs the payload with the secret, within five minutes of `now`. |
+| `signPayload(payload, secret, at?)` | The `Stripe-Signature` header Stripe would send for a payload. For tests. |
+| `ImportStripeHistoryJob` | A job whose `run()` calls `importHistory()`. |
+
+### checkout
+
+A price with an `interval` starts a subscription, and a price without one is
+paid once. A price whose `vendor` is `stripe` is sent to Stripe by its Stripe
+id. A price the app made with `upsertPrice` is sent inline with its amount,
+currency, interval and product name, so nobody creates the price in the Stripe
+dashboard.
+
+The first time a billing customer checks out, `checkout` creates a Stripe
+customer and saves the Stripe customer id on the billing customer. The
+subscription or payment that Stripe makes carries the billing price id in its
+metadata, and the webhook reads the id from there.
+
+### importHistory
+
+```ts
+function importHistory(options?: { since?: Date }): Promise<ImportCounts>;
+
+interface ImportCounts {
+  customers: number;
+  products: number;
+  prices: number;
+  subscriptions: number;
+  payments: number;
+  refunds: number;
+  payouts: number;
+}
+```
+
+`importHistory` reads customers, products, prices, subscriptions, charges,
+refunds and payouts, 100 to a request, and records each kind oldest first. It
+reads each charge with its balance transaction, so each payment has
+`grossCents`, `feeCents` and `netCents` before billing calls `onPaid`. Only a
+charge that succeeded becomes a payment, and only a payout whose status is
+`paid` becomes a payout.
+
+`importHistory` can run again at any time. A record that billing already has
+is not recorded again and calls no hook. It sends only `GET` requests, so a
+restricted key with read access to customers, products, prices, subscriptions,
+charges, balance transactions, invoices, refunds and payouts is enough. When
+Stripe answers 429, the package waits the number of seconds in the
+`Retry-After` header and sends the request again.
+
+To run the import in a worker, schedule the job:
+
+```ts
+import { ImportStripeHistoryJob } from "@elements/billing-stripe";
+
+app.cron("every day at 3am", "stripe import", () => new ImportStripeHistoryJob().schedule());
+```
+
+## Routes
+
+| Route | What it does |
+|---|---|
+| `POST <path>/webhook` | Receives a Stripe event. It has no session and checks the `Stripe-Signature` header against `webhookSecret`. |
+
+The route computes the HMAC-SHA256 of the timestamp, a dot and the request
+body as it was sent, and compares the result to the header with a
+constant-time comparison. A signature older than five minutes, or a body the
+secret did not sign, is answered with 400 and nothing is written.
+
+In the Stripe dashboard, add an endpoint at `<app url>/billing/stripe/webhook`
+with these events:
+
+| Event | What is written to billing |
+|---|---|
+| `checkout.session.completed` | The session's subscription, and the charge of its invoice or payment intent as a payment. |
+| `invoice.paid` | The invoice's subscription, and its charge as a payment with the invoice's tax. |
+| `charge.succeeded` | The charge as a payment, with its fee and net from the balance transaction. |
+| `charge.refunded` | Each refund of the charge, and the payment's status. |
+| `customer.subscription.created`, `customer.subscription.updated`, `customer.subscription.deleted` | The subscription with its status, period end and cancel time. |
+| `payout.paid` | The payout. |
+
+The handler reads the object each event names from Stripe again before it
+writes the object. An event delivered twice is handled once: the second
+delivery sends no request to Stripe and changes no row. A charge named by
+several events is recorded as one payment. The event is marked as handled in
+the same `db.tx()` as its rows, so when the handler throws, the route answers
+500, no row is written, and Stripe sends the event again.
+
+## Tests
+
+`src/test.ts` answers every Stripe request from recorded response objects. It
+checks signature verification, each webhook event, a duplicate event,
+`importHistory` over two pages of charges with one 429 answer, and `checkout`.
