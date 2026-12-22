@@ -1,5 +1,5 @@
 import { test, equal, throwsAsync } from "@elements/app";
-import { configure as configureBilling } from "@elements/billing";
+import { BillingAction, configure as configureBilling } from "@elements/billing";
 import { configure } from "./configure";
 import { StripeRequest, StripeResponse } from "./models";
 import { importNow } from "./rpc";
@@ -21,15 +21,32 @@ test("importNow", () => {
     await throwsAsync(() => importNow());
   });
 
-  test("it refuses when billing's authorize function throws", async () => {
+  test("it refuses when billing's authorize function refuses BillingAction.Import", async () => {
     configureBilling({}, {
-      authorize: () => {
-        throw new Error("not allowed");
+      authorize: (action) => {
+        if (action === BillingAction.Import) {
+          throw new Error("not allowed");
+        }
       },
     });
     configure({ secretKey: "sk_test_x" }, { fetch: emptyStripe });
 
     await throwsAsync(() => importNow());
+  });
+
+  test("it imports when billing's authorize function refuses only BillingAction.Read", async () => {
+    configureBilling({}, {
+      authorize: (action) => {
+        if (action === BillingAction.Read) {
+          throw new Error("not allowed");
+        }
+      },
+    });
+    configure({ secretKey: "sk_test_x" }, { fetch: emptyStripe });
+
+    const counts = await importNow();
+
+    equal(counts.payments, 0);
   });
 
   test("it imports when billing's authorize function allows it", async () => {

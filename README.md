@@ -17,8 +17,16 @@ import { router as billingStripeRouter } from "@elements/billing-stripe/router";
 billingStripe.configure(config.billingStripe);
 
 billing.configure(config.billing, {
-  authorize: () => {
-    requireFinance();
+  authorize: (action) => {
+    switch (action) {
+      case billing.BillingAction.Read:
+        requireFinance();
+        break;
+
+      case billing.BillingAction.Import:
+        requireAdmin();
+        break;
+    }
   },
 
   checkout: billingStripe.checkout,
@@ -77,7 +85,7 @@ Every function has the `@server` build tag and returns a promise, except
 | `verifySignature(payload, header, secret, now?)` | Whether a `Stripe-Signature` header signs the payload with the secret, within five minutes of `now`. |
 | `signPayload(payload, secret, at?)` | The `Stripe-Signature` header Stripe would send for a payload. For tests. |
 | `ImportStripeHistoryJob` | A job whose `run()` calls `importHistory()`. |
-| `importNow()` | The `@rpc` form of `importHistory()`, for a button on a page. It calls billing's `authorize` first, so the access rule the app gave billing covers it. |
+| `importNow()` | The `@rpc` form of `importHistory()`, for a button on a page. It calls billing's `authorize` first with `BillingAction.Import`, so the `authorize` hook the app passed to billing decides who may import. With no hook it throws a `ForbiddenError`. |
 
 ### checkout
 
