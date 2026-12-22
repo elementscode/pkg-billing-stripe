@@ -41,7 +41,7 @@ let hooks: StripeHooks = {};
 
 /**
  * Sets the Stripe key, the webhook secret and the hooks. Call it in the
- * app's index.ts before `app.start(config)`.
+ * app's setup/packages.ts, which the web server, the job worker and tests all run.
  *
  * @server
  */

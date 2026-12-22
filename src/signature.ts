@@ -2,7 +2,7 @@
 // package system issues note of 2026-12-22, "#zlib"), so crypto is imported
 // by its plain name. Every function here has the @server build tag. Change
 // this back to "#crypto" when the redirect resolves.
-import { createHmac, timingSafeEqual } from "crypto";
+import { createHmac, timingSafeEqual } from "#crypto";
 
 /* Stripe signs an event when it sends it. One older than this is refused,
    so a captured request cannot be sent again later. */
