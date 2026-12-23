@@ -1,6 +1,7 @@
 # @elements/billing-stripe
 
-Stripe for `@elements/billing`. The package creates Stripe Checkout Sessions,
+Stripe for `@elements/billing`. The package creates Stripe Checkout Sessions
+and billing portal sessions, creates billing's products and prices in Stripe,
 receives Stripe's webhook events and imports an account's history. It calls
 the Stripe REST API with `fetch` and has no tables: it writes billing's tables
 by calling the functions `@elements/billing` exports, with `stripe` as the
@@ -31,7 +32,8 @@ billing.configure(config.billing, {
     }
   },
 
-  checkout: billingStripe.checkout,
+  // Only for an app that calls billing.startCheckout().
+  checkout: billingStripe.checkoutRequest,
 });
 
 app.route("/billing/stripe/*", billingStripeRouter);
@@ -66,6 +68,10 @@ interface StripeHooks {
 }
 ```
 
+- With no `secretKey`, `isConfigured()` returns false, and `checkout`,
+  `checkoutRequest`, `confirmCheckout`, `portalUrl`, `importHistory` and
+  `importNow` throw a `StripeNotConfiguredError`. The class is exported, so an
+  app catches it and shows its own setup message.
 - The package sends `secretKey` to Stripe in the `Authorization` header of
   each request. It does not log the key and does not put the key in an error
   message.
@@ -81,7 +87,13 @@ Every function has the `@server` build tag and returns a promise, except
 
 | Function | Result |
 |---|---|
-| `checkout(request)` | Creates a Checkout Session for the price and the customer of a billing `CheckoutRequest` and returns its URL. Pass it to billing as the `checkout` hook. |
+| `checkout(input)` | Starts a checkout of a billing price for a signed-in user and returns the Stripe Checkout URL. "checkout" below has the input. |
+| `confirmCheckout(sessionId)` | Reads a Checkout Session from Stripe and, when the buyer finished it, records its subscription and payment. Returns whether the buyer finished it. |
+| `portalUrl(userId, returnUrl)` | Creates a session of Stripe's billing portal for the user's Stripe customer and returns its URL. In the portal the user changes their card, cancels or changes their subscription and reads their invoices. Throws a `NoStripeCustomerError` for a user who has never started a checkout. |
+| `checkoutRequest(request)` | Creates a Checkout Session for the price and the customer of a billing `CheckoutRequest` and returns its URL. An app that calls billing's `startCheckout` passes it to billing as the `checkout` hook. |
+| `isConfigured()` | Whether a `secretKey` was passed to `configure`. Returns a value, not a promise. |
+| `isTestMode()` | Whether the `secretKey` starts with `sk_test_` or `rk_test_`. Returns a value, not a promise. |
+| `productInStripe(product)`, `priceInStripe(price)` | Creates a billing product or price in Stripe and saves the Stripe id on the billing row. For a row that has a Stripe id, updates the Stripe product's name, description, features and `active`, or the Stripe price's `active`. Returns the billing row. |
 | `importHistory(options?)` | Reads the account's history from Stripe and records it in billing. Returns the number of records it added, by kind. |
 | `handleEvent(event)` | Writes the records of one Stripe event whose signature was verified to billing. Returns false, and writes no row, for an event id it has seen before. |
 | `receiveWebhook(payload, signature)` | Verifies the signature of a webhook body, then calls `handleEvent` with the event in the body. Returns false when the signature is not valid. |
@@ -93,16 +105,99 @@ Every function has the `@server` build tag and returns a promise, except
 
 ### checkout
 
-A price with an `interval` starts a subscription, and a price without one is
-paid once. A price whose `vendor` is `stripe` is sent to Stripe by its Stripe
-id. A price the app made with `upsertPrice` is sent inline with its amount,
-currency, interval and product name, so nobody creates the price in the Stripe
-dashboard.
+```ts
+function checkout(input: CheckoutInput): Promise<string>;
 
-The first time a billing customer checks out, `checkout` creates a Stripe
-customer and saves the Stripe customer id on the billing customer. The
-subscription or payment that Stripe makes carries the billing price id in its
-metadata, and the webhook reads the id from there.
+interface CheckoutInput {
+  userId: string;     // the signed-in user's id
+  email: string;
+  name?: string;
+  priceId: string;    // the id of a billing price
+  successUrl: string; // where Stripe sends the buyer after paying
+  cancelUrl: string;  // where Stripe sends a buyer who goes back
+  quantity?: number;  // 1 when left out
+  trialDays?: number; // starts a subscription with a trial of that many days
+}
+```
+
+`checkout` finds or adds the billing customer whose `userId` is the user's id.
+The first time that customer checks out, `checkout` creates a Stripe customer
+and saves the Stripe customer id on the billing customer. Each later checkout
+of the same user sends the saved Stripe customer id.
+
+A price with an `interval` starts a subscription, and a price without one is
+paid once. A billing price that has no Stripe id is created in Stripe by its
+first checkout, and its product is created first when the product has no
+Stripe id. `checkout` saves both Stripe ids on the billing rows as `vendor`
+and `vendorId`. A price or product whose `active` is false is refused with a
+`ValidationError`.
+
+Stripe replaces `{CHECKOUT_SESSION_ID}` in `successUrl` with the id of the
+session. When `successUrl` does not contain `{CHECKOUT_SESSION_ID}`,
+`checkout` adds `session_id={CHECKOUT_SESSION_ID}` to its query string.
+
+```ts
+/** @rpc */
+export async function choosePlan(priceId: string): Promise<string> {
+  const user = currentUser();
+
+  return await checkout({
+    userId: user.id,
+    email: user.email,
+    priceId,
+    successUrl: `${getAppUrl()}/account/thanks`,
+    cancelUrl: `${getAppUrl()}/pricing`,
+  });
+}
+```
+
+### confirmCheckout
+
+```ts
+function confirmCheckout(sessionId: string): Promise<boolean>;
+```
+
+The page at `successUrl` calls `confirmCheckout` with the `session_id` of its
+URL, then calls billing's `currentPlan`.
+
+```ts
+export default async function route(req: Request, res: Response) {
+  const userId = session.userId();
+
+  await confirmCheckout(String(req.query.session_id ?? ""));
+
+  return new html({ plan: await currentPlan(userId) });
+}
+```
+
+`confirmCheckout` writes the subscription to the billing customer who started
+the checkout, the customer that has the user's `userId`. Billing then calls
+`onPlanChanged`, and `currentPlan(userId)` returns the plan. A development
+machine has no URL Stripe can post a webhook to, so on a development machine
+`confirmCheckout` is the only function that records the checkout.
+
+`confirmCheckout` and the webhook write the same rows from what each reads
+from Stripe. An app can call both, in either order and any number of times:
+the subscription and the payment are recorded once and `onPlanChanged` is
+called once. `confirmCheckout` returns false and writes no row for a session
+the buyer has not finished, for an id Stripe does not know, and for text that
+is not a session id.
+
+### portalUrl
+
+```ts
+function portalUrl(userId: string, returnUrl: string): Promise<string>;
+
+/** @rpc */
+export async function manageBilling(): Promise<string> {
+  return await portalUrl(session.userId(), `${getAppUrl()}/account`);
+}
+```
+
+The URL opens the portal once. Call `portalUrl` each time the user asks for
+the portal. A change the user makes in the portal reaches billing through the
+webhook's `customer.subscription.updated` and `customer.subscription.deleted`
+events.
 
 ### importHistory
 
@@ -207,7 +302,7 @@ with these events:
 
 | Event | What is written to billing |
 |---|---|
-| `checkout.session.completed` | The session's subscription, and the charge of its invoice or payment intent as a payment. |
+| `checkout.session.completed` | The session's subscription, written to the billing customer who started the checkout, and the charge of its invoice or payment intent as a payment. |
 | `invoice.paid` | The invoice's subscription, and its charge as a payment with the invoice's tax. |
 | `charge.succeeded` | The charge as a payment, with its fee and net from the balance transaction. |
 | `charge.refunded` | Each refund of the charge. Billing computes the payment's `refundedCents` and `state` from the refunds. |
@@ -225,7 +320,9 @@ the same `db.tx()` as its rows, so when the handler throws, the route answers
 
 `src/test.ts` answers every Stripe request from recorded response objects. It
 checks signature verification, each webhook event, a duplicate event,
-`importHistory` over two pages of charges with one 429 answer, and `checkout`.
+`importHistory` over two pages of charges with one 429 answer, `checkout`,
+`confirmCheckout` before and after the webhook, `portalUrl`, each function with
+no `secretKey`, and a product and a price created and updated in Stripe.
 It calls `subscriptionStatusOf`, `payoutStatusOf` and `priceIntervalOf` with
 every word Stripe documents and with a word Stripe does not document.
 

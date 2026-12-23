@@ -24,8 +24,10 @@ import { currencyOf, payoutStatusOf, priceIntervalOf, subscriptionStatusOf } fro
 import {
   StripeBalanceTransaction,
   StripeCharge,
+  StripeCheckoutSession,
   StripeCustomer,
   StripeInvoice,
+  StripePaymentIntent,
   StripePayout,
   StripePrice,
   StripeProduct,
@@ -282,6 +284,75 @@ export async function saveChargeWithId(chargeId: string): Promise<boolean> {
   }
 
   return await saveCharge(await stripeGet<StripeCharge>(`/v1/charges/${chargeId}`, { expand: CHARGE_EXPAND }));
+}
+
+/**
+ * Reads a subscription from Stripe and writes it as it is now.
+ *
+ * @server
+ */
+export async function saveSubscriptionWithId(subscriptionId: string): Promise<void> {
+  await saveSubscription(await stripeGet<StripeSubscription>(`/v1/subscriptions/${subscriptionId}`));
+}
+
+/**
+ * Reads an invoice from Stripe and writes its subscription and its charge.
+ *
+ * @server
+ */
+export async function saveInvoiceWithId(invoiceId: string): Promise<void> {
+  const invoice = await stripeGet<StripeInvoice>(`/v1/invoices/${invoiceId}`);
+
+  if (invoice.subscription) {
+    await saveSubscriptionWithId(invoice.subscription);
+  }
+
+  if (invoice.charge) {
+    await saveChargeWithId(invoice.charge);
+  }
+}
+
+/* A checkout session names the billing customer it was started for in
+   client_reference_id. When that customer has no Stripe id yet, it is given
+   the session's, so the subscription that follows is written to the row
+   that has the app's userId. */
+function tieCustomer(session: StripeCheckoutSession): void {
+  if (!session.customer || findCustomerByVendorId(VENDOR, session.customer)) {
+    return;
+  }
+
+  const own = customerWithId(session.client_reference_id ?? undefined);
+
+  if (own && own.vendorId === null) {
+    upsertCustomer({ id: own.id, vendor: VENDOR, vendorId: session.customer });
+  }
+}
+
+/**
+ * Writes what a finished checkout session made: its subscription with the
+ * subscription's customer and price, and its payment. The webhook and
+ * `confirmCheckout` both call it, in either order and any number of times.
+ *
+ * @server
+ */
+export async function saveCheckoutSession(session: StripeCheckoutSession): Promise<void> {
+  tieCustomer(session);
+
+  if (session.subscription) {
+    await saveSubscriptionWithId(session.subscription);
+  }
+
+  if (session.invoice) {
+    await saveInvoiceWithId(session.invoice);
+  }
+
+  if (session.payment_intent) {
+    const intent = await stripeGet<StripePaymentIntent>(`/v1/payment_intents/${session.payment_intent}`);
+
+    if (intent.latest_charge) {
+      await saveChargeWithId(intent.latest_charge);
+    }
+  }
 }
 
 /* The payment a refund belongs to, recorded first when billing has not

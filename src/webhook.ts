@@ -2,20 +2,15 @@ import { db } from "@elements/app";
 import { recordEvent } from "@elements/billing";
 import { stripeGet } from "./client";
 import { stripeOptions } from "./configure";
-import {
-  StripeCheckoutSession,
-  StripeEvent,
-  StripeInvoice,
-  StripePaymentIntent,
-  StripePayout,
-  StripeSubscription,
-} from "./models";
+import { StripeCheckoutSession, StripeEvent, StripePayout } from "./models";
 import {
   VENDOR,
   saveChargeWithId,
+  saveCheckoutSession,
+  saveInvoiceWithId,
   savePayout,
   saveRefundsOfCharge,
-  saveSubscription,
+  saveSubscriptionWithId,
 } from "./records";
 import { verifySignature } from "./signature";
 
@@ -23,40 +18,8 @@ import { verifySignature } from "./signature";
    so what is written is its state now, in the API version this package
    reads, whatever version the event was sent in. */
 
-async function onSubscription(id: string): Promise<void> {
-  await saveSubscription(await stripeGet<StripeSubscription>(`/v1/subscriptions/${id}`));
-}
-
-async function onInvoice(id: string): Promise<void> {
-  const invoice = await stripeGet<StripeInvoice>(`/v1/invoices/${id}`);
-
-  if (invoice.subscription) {
-    await onSubscription(invoice.subscription);
-  }
-
-  if (invoice.charge) {
-    await saveChargeWithId(invoice.charge);
-  }
-}
-
 async function onCheckoutSession(id: string): Promise<void> {
-  const session = await stripeGet<StripeCheckoutSession>(`/v1/checkout/sessions/${id}`);
-
-  if (session.subscription) {
-    await onSubscription(session.subscription);
-  }
-
-  if (session.invoice) {
-    await onInvoice(session.invoice);
-  }
-
-  if (session.payment_intent) {
-    const intent = await stripeGet<StripePaymentIntent>(`/v1/payment_intents/${session.payment_intent}`);
-
-    if (intent.latest_charge) {
-      await saveChargeWithId(intent.latest_charge);
-    }
-  }
+  await saveCheckoutSession(await stripeGet<StripeCheckoutSession>(`/v1/checkout/sessions/${id}`));
 }
 
 async function apply(event: StripeEvent): Promise<void> {
@@ -68,7 +31,7 @@ async function apply(event: StripeEvent): Promise<void> {
       break;
 
     case "invoice.paid":
-      await onInvoice(id);
+      await saveInvoiceWithId(id);
       break;
 
     case "charge.succeeded":
@@ -82,7 +45,7 @@ async function apply(event: StripeEvent): Promise<void> {
     case "customer.subscription.created":
     case "customer.subscription.updated":
     case "customer.subscription.deleted":
-      await onSubscription(id);
+      await saveSubscriptionWithId(id);
       break;
 
     case "payout.paid":

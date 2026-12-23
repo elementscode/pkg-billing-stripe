@@ -1,4 +1,4 @@
-import { stripeHooks, stripeOptions } from "./configure";
+import { requireConfigured, stripeHooks, stripeOptions } from "./configure";
 import { StripeList, StripeResponse } from "./models";
 
 const API = "https://api.stripe.com";
@@ -72,11 +72,9 @@ function retryAfter(response: StripeResponse): number {
 }
 
 async function send(method: string, path: string, params: StripeParams): Promise<unknown> {
-  const key = stripeOptions().secretKey;
+  requireConfigured();
 
-  if (!key) {
-    throw new Error("@elements/billing-stripe: pass secretKey to billingStripe.configure().");
-  }
+  const key = stripeOptions().secretKey;
 
   const encoded = encodeParams(params);
   const isGet = method === "GET";

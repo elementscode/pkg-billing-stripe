@@ -26,6 +26,8 @@ export interface StripeProduct {
   created: number;
   name: string;
   active: boolean;
+  description?: string | null;
+  marketing_features?: { name?: string }[];
 }
 
 export interface StripePrice {
@@ -104,13 +106,44 @@ export interface StripePayout {
   status: string;
 }
 
+/**
+ * status is "open" until the buyer finishes, then "complete", and "expired"
+ * for a session nobody finished. client_reference_id is the id of the
+ * billing customer, as `checkout` sets it.
+ */
 export interface StripeCheckoutSession {
   id: string;
   url: string | null;
+  status?: string | null;
+  client_reference_id?: string | null;
   customer: string | null;
   subscription: string | null;
   payment_intent: string | null;
   invoice: string | null;
+}
+
+/** A session of Stripe's billing portal. url is where to send the customer. */
+export interface StripePortalSession {
+  id: string;
+  url: string;
+}
+
+/**
+ * What `checkout` takes: the signed-in user, the billing price they chose,
+ * and where Stripe sends them afterwards. successUrl is given
+ * `session_id={CHECKOUT_SESSION_ID}` when it does not name the session
+ * itself, and Stripe puts the session's id there. trialDays starts a
+ * subscription with a trial of that many days.
+ */
+export interface CheckoutInput {
+  userId: string;
+  email: string;
+  name?: string;
+  priceId: string;
+  successUrl: string;
+  cancelUrl: string;
+  quantity?: number;
+  trialDays?: number;
 }
 
 export interface StripePaymentIntent {

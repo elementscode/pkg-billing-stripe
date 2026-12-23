@@ -28,6 +28,18 @@ export interface StripeHooks {
   fetch?: (url: string, request: StripeRequest) => Promise<StripeResponse>;
 }
 
+/**
+ * No Stripe secret key was passed to `configure`. Every function that talks
+ * to Stripe throws it, so an app can catch it and show its own setup
+ * message.
+ */
+export class StripeNotConfiguredError extends Error {
+  constructor() {
+    super("@elements/billing-stripe: no Stripe secret key is set. Pass secretKey to billingStripe.configure().");
+    this.name = "StripeNotConfiguredError";
+  }
+}
+
 const DEFAULTS: Required<StripeOptions> = {
   secretKey: "",
   webhookSecret: "",
@@ -58,4 +70,36 @@ export function stripeOptions(): Required<StripeOptions> {
 /** @server */
 export function stripeHooks(): StripeHooks {
   return hooks;
+}
+
+/**
+ * Whether a Stripe secret key was passed to `configure`. When it is false,
+ * `checkout`, `confirmCheckout`, `portalUrl` and the import throw a
+ * StripeNotConfiguredError.
+ *
+ * @server
+ */
+export function isConfigured(): boolean {
+  return options.secretKey !== "";
+}
+
+/**
+ * Throws a StripeNotConfiguredError when no secret key is set.
+ *
+ * @server
+ */
+export function requireConfigured(): void {
+  if (!isConfigured()) {
+    throw new StripeNotConfiguredError();
+  }
+}
+
+/**
+ * Whether the secret key is a test mode key. Stripe's test keys start with
+ * `sk_test_` or `rk_test_`.
+ *
+ * @server
+ */
+export function isTestMode(): boolean {
+  return /^(sk|rk)_test_/.test(options.secretKey);
 }

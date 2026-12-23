@@ -346,7 +346,7 @@
       },
       {
         "kind": "peerDependency",
-        "spec": "@elements/ui@>=0.29.0",
+        "spec": "@elements/ui@>=0.30.0",
         "uri": "local://@elements/ui"
       }
     ]

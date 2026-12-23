@@ -1,15 +1,20 @@
-import { test, equal } from "@elements/app";
+import { test, equal, throwsAsync } from "@elements/app";
 import {
   Payment,
   PaymentState,
   PayoutStatus,
+  PlanChange,
   PriceInterval,
   ProductKind,
   Subscription,
   SubscriptionStatus,
   configure as configureBilling,
+  currentPlan,
+  customerFor,
   findCustomerByVendorId,
   findPaymentByVendorId,
+  findPrice,
+  findProduct,
   findSubscriptionByVendorId,
   listCustomers,
   listPayments,
@@ -18,12 +23,15 @@ import {
   listProducts,
   listRefunds,
   listSubscriptions,
+  startCheckout,
   upsertCustomer,
   upsertPrice,
   upsertProduct,
 } from "@elements/billing";
-import { checkout } from "./checkout";
-import { configure } from "./configure";
+import { priceUrl, productUrl, pushPrice, pushProduct } from "./catalog";
+import { checkout, checkoutRequest, confirmCheckout } from "./checkout";
+import { StripeNotConfiguredError, configure, isConfigured, isTestMode } from "./configure";
+import { NoStripeCustomerError, portalUrl } from "./portal";
 import { importHistory } from "./import";
 import { StripeEvent, StripeRequest, StripeResponse } from "./models";
 import { signPayload, verifySignature } from "./signature";
@@ -131,6 +139,33 @@ const PAYOUT = {
   currency: "usd",
   status: "paid",
 };
+
+/* The session of a checkout the buyer finished: Stripe made the
+   subscription and its first invoice. */
+const FINISHED_SESSION = {
+  id: "cs_test_1",
+  url: null,
+  status: "complete",
+  client_reference_id: null,
+  customer: "cus_A1",
+  subscription: "sub_S1",
+  payment_intent: null,
+  invoice: "in_I1",
+};
+
+/* The id of one of the app's users. */
+const ADA = "019b0000-0000-7000-8000-000000000001";
+
+/** What the call throws, or undefined when it throws nothing. */
+async function errorOf(call: () => unknown): Promise<unknown> {
+  try {
+    await call();
+  } catch (error) {
+    return error;
+  }
+
+  return undefined;
+}
 
 /** One recorded answer: a status, headers and a JSON body. */
 interface Recorded {
@@ -658,6 +693,8 @@ test("billing-stripe", () => {
   test("checkout", () => {
     function checkoutAnswers() {
       return {
+        "POST /v1/products": { body: { ...PRODUCT, id: "prod_NEW" } },
+        "POST /v1/prices": { body: { ...PRICE, id: "price_NEW", product: "prod_NEW" } },
         "POST /v1/customers": { body: { ...CUSTOMER, id: "cus_NEW" } },
         "POST /v1/checkout/sessions": {
           body: { id: "cs_9", url: "https://checkout.stripe.com/c/pay/cs_9", customer: "cus_NEW" },
@@ -665,51 +702,460 @@ test("billing-stripe", () => {
       };
     }
 
-    test("a price the app made is sent inline, and the customer is made in Stripe once", async () => {
+    test("the first checkout makes the customer, product and price in Stripe, and the next one uses them again", async () => {
       const { stripe } = setUp(checkoutAnswers());
 
-      const product = upsertProduct({ name: "Team plan" });
+      const product = upsertProduct({ name: "Team plan", description: "For a small team.", features: ["Five seats"] });
       const price = upsertPrice({ productId: product.id, amountCents: 5000, interval: PriceInterval.Month });
-      const customer = upsertCustomer({ email: "ada@example.com", userId: "019b0000-0000-7000-8000-000000000001" });
 
-      equal(await checkout({ price, product, customer }), "https://checkout.stripe.com/c/pay/cs_9");
+      const url = await checkout({
+        userId: ADA,
+        email: "ada@example.com",
+        priceId: price.id,
+        successUrl: "https://app.example.com/thanks",
+        cancelUrl: "https://app.example.com/pricing",
+      });
 
-      const session = stripe.calls[1].body;
+      equal(url, "https://checkout.stripe.com/c/pay/cs_9");
 
-      equal(stripe.calls[0].body.includes(`metadata[billingCustomerId]=${customer.id}`), true);
+      const customer = customerFor(ADA);
+      const paths = stripe.calls.map((call) => `${call.method} ${call.path}`);
+
+      equal(paths, ["POST /v1/products", "POST /v1/prices", "POST /v1/customers", "POST /v1/checkout/sessions"]);
+
+      equal(stripe.calls[0].body.includes("name=Team plan"), true);
+      equal(stripe.calls[0].body.includes("description=For a small team."), true);
+      equal(stripe.calls[0].body.includes("marketing_features[0][name]=Five seats"), true);
+      equal(stripe.calls[0].body.includes(`metadata[billingProductId]=${product.id}`), true);
+
+      equal(stripe.calls[1].body.includes("product=prod_NEW"), true);
+      equal(stripe.calls[1].body.includes("unit_amount=5000"), true);
+      equal(stripe.calls[1].body.includes("currency=usd"), true);
+      equal(stripe.calls[1].body.includes("recurring[interval]=month"), true);
+      equal(stripe.calls[1].body.includes(`metadata[billingPriceId]=${price.id}`), true);
+
+      equal(stripe.calls[2].body.includes("email=ada@example.com"), true);
+      equal(stripe.calls[2].body.includes(`metadata[billingCustomerId]=${customer?.id}`), true);
+
+      const session = stripe.calls[3].body;
+
       equal(session.includes("mode=subscription"), true);
       equal(session.includes("customer=cus_NEW"), true);
-      equal(session.includes("line_items[0][price_data][unit_amount]=5000"), true);
-      equal(session.includes("line_items[0][price_data][recurring][interval]=month"), true);
-      equal(session.includes("line_items[0][price_data][currency]=usd"), true);
-      equal(session.includes("line_items[0][price_data][product_data][name]=Team plan"), true);
+      equal(session.includes(`client_reference_id=${customer?.id}`), true);
+      equal(session.includes("line_items[0][price]=price_NEW"), true);
+      equal(session.includes("line_items[0][quantity]=1"), true);
       equal(session.includes(`subscription_data[metadata][billingPriceId]=${price.id}`), true);
-      equal(session.includes("success_url=https://app.example.com/"), true);
-      equal(findCustomerByVendorId("stripe", "cus_NEW")?.id, customer.id);
+      equal(session.includes("success_url=https://app.example.com/thanks?session_id={CHECKOUT_SESSION_ID}"), true);
+      equal(session.includes("cancel_url=https://app.example.com/pricing"), true);
+      equal(session.includes("trial_period_days"), false);
 
-      const linked = findCustomerByVendorId("stripe", "cus_NEW");
+      equal(customer?.userId, ADA);
+      equal(customer?.vendorId, "cus_NEW");
+      equal(findProduct(product.id).vendorId, "prod_NEW");
+      equal(findProduct(product.id).features, ["Five seats"]);
+      equal(findPrice(price.id).vendor, "stripe");
+      equal(findPrice(price.id).vendorId, "price_NEW");
 
-      await checkout({ price, product, customer: linked!, successUrl: "https://app.example.com/thanks" });
+      await checkout({
+        userId: ADA,
+        email: "ada@example.com",
+        priceId: price.id,
+        successUrl: "https://app.example.com/thanks?from=pricing",
+        cancelUrl: "https://app.example.com/pricing",
+        quantity: 3,
+        trialDays: 14,
+      });
 
-      equal(stripe.calls.filter((call) => call.path === "/v1/customers").length, 1);
-      equal(stripe.calls[2].body.includes("success_url=https://app.example.com/thanks"), true);
+      equal(stripe.calls.length, 5);
+      equal(stripe.calls[4].path, "/v1/checkout/sessions");
+      equal(stripe.calls[4].body.includes("customer=cus_NEW"), true);
+      equal(stripe.calls[4].body.includes("line_items[0][price]=price_NEW"), true);
+      equal(stripe.calls[4].body.includes("line_items[0][quantity]=3"), true);
+      equal(stripe.calls[4].body.includes("subscription_data[trial_period_days]=14"), true);
+      equal(stripe.calls[4].body.includes("thanks?from=pricing&session_id={CHECKOUT_SESSION_ID}"), true);
+      equal(listCustomers().length, 1);
     });
 
-    test("a one-time price from Stripe is named by its Stripe id", async () => {
+    test("a one-time price from Stripe is named by its Stripe id, and a success URL that names the session is kept", async () => {
       const { stripe } = setUp(checkoutAnswers());
 
       const product = upsertProduct({ name: "Setup", vendor: "stripe", vendorId: "prod_X" });
       const price = upsertPrice({ productId: product.id, amountCents: 2000, vendor: "stripe", vendorId: "price_X" });
-      const customer = upsertCustomer({ email: "ada@example.com", vendor: "stripe", vendorId: "cus_A1" });
 
-      await checkout({ price, product, customer });
+      upsertCustomer({ email: "ada@example.com", userId: ADA, vendor: "stripe", vendorId: "cus_A1" });
 
-      equal(stripe.calls.length, 1);
-      equal(stripe.calls[0].body.includes("mode=payment"), true);
-      equal(stripe.calls[0].body.includes("line_items[0][price]=price_X"), true);
-      equal(stripe.calls[0].body.includes("customer=cus_A1"), true);
+      await checkout({
+        userId: ADA,
+        email: "ada@example.com",
+        priceId: price.id,
+        successUrl: "https://app.example.com/thanks/{CHECKOUT_SESSION_ID}",
+        cancelUrl: "https://app.example.com/pricing",
+      });
+
+      const sessions = stripe.calls.filter((call) => call.path === "/v1/checkout/sessions");
+
+      equal(stripe.calls.filter((call) => call.path === "/v1/prices").length, 0);
+      equal(stripe.calls.filter((call) => call.path === "/v1/customers").length, 0);
+      equal(sessions.length, 1);
+      equal(sessions[0].body.includes("mode=payment"), true);
+      equal(sessions[0].body.includes("line_items[0][price]=price_X"), true);
+      equal(sessions[0].body.includes("customer=cus_A1"), true);
+      equal(sessions[0].body.includes("success_url=https://app.example.com/thanks/{CHECKOUT_SESSION_ID}&"), true);
     });
 
+    test("an archived price is refused and nothing is sent to Stripe", async () => {
+      const { stripe } = setUp(checkoutAnswers());
+
+      const product = upsertProduct({ name: "Team plan" });
+      const price = upsertPrice({ productId: product.id, amountCents: 5000, interval: PriceInterval.Month, active: false });
+
+      await throwsAsync(() => checkout({
+        userId: ADA,
+        email: "ada@example.com",
+        priceId: price.id,
+        successUrl: "https://app.example.com/thanks",
+        cancelUrl: "https://app.example.com/pricing",
+      }));
+
+      equal(stripe.calls.length, 0);
+      equal(customerFor(ADA), null);
+    });
+
+    test("checkoutRequest is billing's checkout hook", async () => {
+      const stripe = fakeStripe(checkoutAnswers());
+
+      configure({ secretKey: "sk_test_recorded" }, { fetch: stripe.fetch });
+      configureBilling({}, { checkout: checkoutRequest });
+
+      const product = upsertProduct({ name: "Team plan" });
+      const price = upsertPrice({ productId: product.id, amountCents: 5000, interval: PriceInterval.Month });
+
+      const url = await startCheckout(
+        price.id,
+        { userId: ADA, email: "ada@example.com" },
+        { successUrl: "https://app.example.com/thanks", cancelUrl: "https://app.example.com/pricing" },
+      );
+
+      equal(url, "https://checkout.stripe.com/c/pay/cs_9");
+      equal(customerFor(ADA)?.vendorId, "cus_NEW");
+    });
+
+    test("with no Stripe key, every function that talks to Stripe throws a StripeNotConfiguredError and writes nothing", async () => {
+      const stripe = fakeStripe(checkoutAnswers());
+
+      configure({}, { fetch: stripe.fetch });
+      configureBilling();
+
+      const product = upsertProduct({ name: "Team plan" });
+      const price = upsertPrice({ productId: product.id, amountCents: 5000, interval: PriceInterval.Month });
+
+      const input = {
+        userId: ADA,
+        email: "ada@example.com",
+        priceId: price.id,
+        successUrl: "https://app.example.com/thanks",
+        cancelUrl: "https://app.example.com/pricing",
+      };
+
+      equal(isConfigured(), false);
+      equal(await errorOf(() => checkout(input)) instanceof StripeNotConfiguredError, true);
+      equal(await errorOf(() => confirmCheckout("cs_test_1")) instanceof StripeNotConfiguredError, true);
+      equal(await errorOf(() => portalUrl(ADA, "https://app.example.com/account")) instanceof StripeNotConfiguredError, true);
+      equal(await errorOf(() => importHistory()) instanceof StripeNotConfiguredError, true);
+      equal(stripe.calls.length, 0);
+      equal(customerFor(ADA), null);
+
+      configure({ secretKey: "sk_test_recorded" }, { fetch: stripe.fetch });
+
+      equal(isConfigured(), true);
+    });
+  });
+
+  test("confirmCheckout", () => {
+    /* Ada chose a price on the pricing page and started a checkout. */
+    async function startedCheckout() {
+      const product = upsertProduct({ name: "Team plan" });
+      const price = upsertPrice({ productId: product.id, amountCents: 5000, interval: PriceInterval.Month });
+      const plans: PlanChange[] = [];
+
+      const stripe = fakeStripe({
+        ...BY_ID,
+        "POST /v1/products": { body: { ...PRODUCT, id: "prod_T1" } },
+        "POST /v1/prices": { body: { ...PRICE, id: "price_M1" } },
+        "POST /v1/customers": { body: CUSTOMER },
+        "POST /v1/checkout/sessions": { body: { id: "cs_test_1", url: "https://checkout.stripe.com/c/pay/cs_test_1" } },
+        "GET /v1/subscriptions/sub_S1": {
+          body: { ...SUBSCRIPTION, metadata: { billingPriceId: price.id } },
+        },
+        "GET /v1/checkout/sessions/cs_test_1": { body: FINISHED_SESSION },
+        "GET /v1/checkout/sessions/cs_test_open": { body: { ...FINISHED_SESSION, status: "open", subscription: null, invoice: null } },
+      });
+
+      configure({ secretKey: "sk_test_recorded", webhookSecret: "whsec_recorded" }, { fetch: stripe.fetch });
+      configureBilling({}, { onPlanChanged: (change) => { plans.push(change); } });
+
+      await checkout({
+        userId: ADA,
+        email: "ada@example.com",
+        priceId: price.id,
+        successUrl: "https://app.example.com/thanks",
+        cancelUrl: "https://app.example.com/pricing",
+      });
+
+      return { stripe, plans, price };
+    }
+
+    test("a finished session records the subscription on the user's customer, so currentPlan answers", async () => {
+      const { plans, price } = await startedCheckout();
+
+      equal(await currentPlan(ADA), null);
+      equal(await confirmCheckout("cs_test_1"), true);
+
+      const plan = await currentPlan(ADA);
+
+      equal(plan?.priceId, price.id);
+      equal(plan?.productName, "Team plan");
+      equal(plan?.amountCents, 5000);
+      equal(plan?.status, SubscriptionStatus.Active);
+      equal(plan?.customerId, customerFor(ADA)?.id);
+      equal(plans.length, 1);
+      equal(plans[0].userId, ADA);
+      equal(plans[0].previous, null);
+      equal(plans[0].current?.priceId, price.id);
+      equal(listPayments().length, 1);
+    });
+
+    test("confirmCheckout and the webhook record the same checkout once, in either order", async () => {
+      const first = await startedCheckout();
+
+      await confirmCheckout("cs_test_1");
+      await confirmCheckout("cs_test_1");
+      await handleEvent(event("evt_1", "checkout.session.completed", "cs_test_1"));
+      await handleEvent(event("evt_2", "customer.subscription.created", "sub_S1"));
+
+      equal(listSubscriptions().length, 1);
+      equal(listPayments().length, 1);
+      equal(listCustomers().length, 1);
+      equal(listPrices().length, 1);
+      equal(first.plans.length, 1);
+    });
+
+    test("the webhook alone ties the subscription to the user, and confirmCheckout after it changes nothing", async () => {
+      const { plans, price } = await startedCheckout();
+
+      await handleEvent(event("evt_1", "checkout.session.completed", "cs_test_1"));
+
+      equal((await currentPlan(ADA))?.priceId, price.id);
+      equal(plans.length, 1);
+      equal(await confirmCheckout("cs_test_1"), true);
+      equal(listSubscriptions().length, 1);
+      equal(listPayments().length, 1);
+      equal(plans.length, 1);
+    });
+
+    test("a session nobody finished, an id Stripe does not know and text that is no session id record nothing", async () => {
+      const { stripe } = await startedCheckout();
+      const sent = stripe.calls.length;
+
+      equal(await confirmCheckout("cs_test_open"), false);
+      equal(await confirmCheckout("cs_test_unknown"), false);
+      equal(stripe.calls.length, sent + 2);
+
+      equal(await confirmCheckout("../customers/cus_A1"), false);
+      equal(await confirmCheckout(""), false);
+      equal(stripe.calls.length, sent + 2);
+      equal(listSubscriptions().length, 0);
+      equal(await currentPlan(ADA), null);
+    });
+
+    test("a session whose customer billing has no Stripe id for is tied by its client_reference_id", async () => {
+      const product = upsertProduct({ name: "Team plan", vendor: "stripe", vendorId: "prod_T1" });
+
+      upsertPrice({
+        productId: product.id,
+        amountCents: 5000,
+        interval: PriceInterval.Month,
+        vendor: "stripe",
+        vendorId: "price_M1",
+      });
+
+      const ada = upsertCustomer({ email: "ada@example.com", userId: ADA });
+
+      setUp({
+        ...BY_ID,
+        "GET /v1/checkout/sessions/cs_test_1": { body: { ...FINISHED_SESSION, client_reference_id: ada.id } },
+      });
+
+      equal(await confirmCheckout("cs_test_1"), true);
+      equal(customerFor(ADA)?.vendorId, "cus_A1");
+      equal(listCustomers().length, 1);
+      equal((await currentPlan(ADA))?.subscriptionId, findSubscriptionByVendorId("stripe", "sub_S1")?.id);
+    });
+  });
+
+  test("portalUrl", () => {
+    test("it makes a portal session for the user's Stripe customer and returns its URL", async () => {
+      const { stripe } = setUp({
+        "POST /v1/billing_portal/sessions": { body: { id: "bps_1", url: "https://billing.stripe.com/p/session/test_1" } },
+      });
+
+      upsertCustomer({ email: "ada@example.com", userId: ADA, vendor: "stripe", vendorId: "cus_A1" });
+
+      equal(await portalUrl(ADA, "https://app.example.com/account"), "https://billing.stripe.com/p/session/test_1");
+      equal(stripe.calls[0].body.includes("customer=cus_A1"), true);
+      equal(stripe.calls[0].body.includes("return_url=https://app.example.com/account"), true);
+    });
+
+    test("a user with no customer, or with a customer Stripe does not have, throws a NoStripeCustomerError", async () => {
+      const { stripe } = setUp({});
+
+      equal(await errorOf(() => portalUrl(ADA, "https://app.example.com/account")) instanceof NoStripeCustomerError, true);
+
+      upsertCustomer({ email: "ada@example.com", userId: ADA });
+
+      equal(await errorOf(() => portalUrl(ADA, "https://app.example.com/account")) instanceof NoStripeCustomerError, true);
+      equal(stripe.calls.length, 0);
+    });
+  });
+
+  test("products and prices in Stripe", () => {
+    function catalogAnswers() {
+      return {
+        "POST /v1/products": { body: { ...PRODUCT, id: "prod_NEW" } },
+        "POST /v1/products/prod_NEW": { body: { ...PRODUCT, id: "prod_NEW" } },
+        "POST /v1/prices": { body: { ...PRICE, id: "price_NEW", product: "prod_NEW" } },
+        "POST /v1/prices/price_NEW": { body: { ...PRICE, id: "price_NEW", product: "prod_NEW", active: false } },
+      };
+    }
+
+    test("pushProduct makes the product in Stripe once and updates it after that", async () => {
+      const { stripe } = setUp(catalogAnswers());
+
+      const product = upsertProduct({ name: "Team plan", description: "For a small team.", features: ["Five seats", "Email support"] });
+
+      await pushProduct(product);
+
+      equal(stripe.calls[0].path, "/v1/products");
+      equal(stripe.calls[0].body.includes("marketing_features[1][name]=Email support"), true);
+      equal(stripe.calls[0].body.includes("active=true"), true);
+      equal(findProduct(product.id).vendorId, "prod_NEW");
+      equal(findProduct(product.id).description, "For a small team.");
+      equal(findProduct(product.id).features, ["Five seats", "Email support"]);
+
+      const changed = upsertProduct({ id: product.id, name: "Team", description: null, features: [], active: false });
+
+      await pushProduct(changed);
+
+      equal(stripe.calls.length, 2);
+      equal(stripe.calls[1].path, "/v1/products/prod_NEW");
+      equal(stripe.calls[1].body.includes("name=Team&"), true);
+      equal(stripe.calls[1].body.includes("active=false"), true);
+      equal(stripe.calls[1].body.includes("description=&"), true);
+      equal(stripe.calls[1].body.endsWith("marketing_features="), true);
+    });
+
+    test("a new product with no description and no features sends neither", async () => {
+      const { stripe } = setUp(catalogAnswers());
+
+      await pushProduct(upsertProduct({ name: "Solo" }));
+
+      equal(stripe.calls[0].body.includes("description"), false);
+      equal(stripe.calls[0].body.includes("marketing_features"), false);
+    });
+
+    test("pushPrice makes the price and its product in Stripe, and archives the price there after that", async () => {
+      const { stripe } = setUp(catalogAnswers());
+
+      const product = upsertProduct({ name: "Team plan" });
+      const price = upsertPrice({ productId: product.id, amountCents: 48000, interval: PriceInterval.Year });
+
+      await pushPrice(price);
+
+      equal(stripe.calls.map((call) => call.path), ["/v1/products", "/v1/prices"]);
+      equal(stripe.calls[1].body.includes("unit_amount=48000"), true);
+      equal(stripe.calls[1].body.includes("recurring[interval]=year"), true);
+      equal(findPrice(price.id).vendorId, "price_NEW");
+      equal(findPrice(price.id).amountCents, 48000);
+      equal(findPrice(price.id).interval, PriceInterval.Year);
+
+      const archived = upsertPrice({ id: price.id, productId: product.id, amountCents: 48000, active: false });
+
+      await pushPrice(archived);
+
+      equal(stripe.calls.length, 3);
+      equal(stripe.calls[2].path, "/v1/prices/price_NEW");
+      equal(stripe.calls[2].body, "active=false");
+    });
+
+    test("a one-time price is sent with no interval", async () => {
+      const { stripe } = setUp(catalogAnswers());
+
+      const product = upsertProduct({ name: "Setup" });
+
+      await pushPrice(upsertPrice({ productId: product.id, amountCents: 2000 }));
+
+      equal(stripe.calls[1].body.includes("recurring"), false);
+    });
+
+    test("a product of another vendor is not sent to Stripe", async () => {
+      const { stripe } = setUp(catalogAnswers());
+
+      const product = upsertProduct({ name: "Team plan", vendor: "otherpay", vendorId: "p_1" });
+
+      await throwsAsync(() => pushProduct(product));
+
+      equal(stripe.calls.length, 0);
+    });
+
+    test("with no Stripe key, pushProduct and pushPrice do nothing and the rows stay local", async () => {
+      const stripe = fakeStripe(catalogAnswers());
+
+      configure({}, { fetch: stripe.fetch });
+
+      const product = upsertProduct({ name: "Team plan" });
+      const price = upsertPrice({ productId: product.id, amountCents: 5000, interval: PriceInterval.Month });
+
+      await pushProduct(product);
+      await pushPrice(price);
+
+      equal(stripe.calls.length, 0);
+      equal(findProduct(product.id).vendorId, null);
+      equal(productUrl(product), null);
+      equal(priceUrl(price), null);
+    });
+
+    test("productUrl and priceUrl are the test dashboard for a test key and the live one for a live key", () => {
+      const product = upsertProduct({ name: "Team plan", vendor: "stripe", vendorId: "prod_T1" });
+
+      const price = upsertPrice({
+        productId: product.id,
+        amountCents: 5000,
+        vendor: "stripe",
+        vendorId: "price_M1",
+      });
+
+      const local = upsertProduct({ name: "Solo" });
+
+      configure({ secretKey: "sk_test_recorded" });
+
+      equal(isTestMode(), true);
+      equal(productUrl(product), "https://dashboard.stripe.com/test/products/prod_T1");
+      equal(priceUrl(price), "https://dashboard.stripe.com/test/prices/price_M1");
+      equal(productUrl(local), null);
+
+      configure({ secretKey: "rk_test_recorded" });
+
+      equal(isTestMode(), true);
+
+      configure({ secretKey: "sk_live_recorded" });
+
+      equal(isTestMode(), false);
+      equal(productUrl(product), "https://dashboard.stripe.com/products/prod_T1");
+      equal(priceUrl(price), "https://dashboard.stripe.com/prices/price_M1");
+    });
+  });
+
+  test("checkout metadata", () => {
     test("a subscription made by checkout takes the billing price named in its metadata", async () => {
       const product = upsertProduct({ name: "Team plan" });
       const price = upsertPrice({ productId: product.id, amountCents: 5000, interval: PriceInterval.Month });
