@@ -27,6 +27,7 @@ billing.configure(config.billing, {
         break;
 
       case billing.BillingAction.Import:
+      case billing.BillingAction.ManageCatalog:
         requireAdmin();
         break;
     }
