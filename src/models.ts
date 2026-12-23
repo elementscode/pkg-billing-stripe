@@ -39,7 +39,8 @@ export interface StripePrice {
 }
 
 /**
- * start_date, trial_end, ended_at and the other times are Unix seconds.
+ * status is one of the eight words subscriptionStatusOf maps to billing's
+ * status. start_date, trial_end, ended_at and the other times are Unix seconds.
  * trial_end is null with no trial, and ended_at is null until the
  * subscription has ended. An item of a metered price has no quantity.
  */

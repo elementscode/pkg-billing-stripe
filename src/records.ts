@@ -1,6 +1,7 @@
 import {
   Customer,
   Payment,
+  PayoutStatus,
   Price,
   Subscription,
   findCustomer,
@@ -19,6 +20,7 @@ import {
   upsertSubscription,
 } from "@elements/billing";
 import { StripeError, stripeGet, stripeList } from "./client";
+import { currencyOf, payoutStatusOf, priceIntervalOf, subscriptionStatusOf } from "./words";
 import {
   StripeBalanceTransaction,
   StripeCharge,
@@ -87,7 +89,7 @@ export function saveCustomer(customer: StripeCustomer): boolean {
   const own = known ? undefined : customerWithId(customer.metadata?.billingCustomerId);
 
   upsertCustomer({
-    id: own && own.vendorId === "" ? own.id : undefined,
+    id: own && own.vendorId === null ? own.id : undefined,
     vendor: VENDOR,
     vendorId: customer.id,
     email: customer.email ?? undefined,
@@ -133,7 +135,7 @@ export function saveProduct(product: StripeProduct): boolean {
 
 /**
  * Writes a Stripe price, and its product first when billing has not seen
- * it. A product with a recurring price is marked recurring.
+ * it. Billing tells that a product is recurring from its prices.
  *
  * @server
  */
@@ -150,19 +152,13 @@ export async function savePrice(price: StripePrice): Promise<boolean> {
     throw new Error(`@elements/billing-stripe: the product of price ${price.id} was not saved.`);
   }
 
-  const interval = price.recurring?.interval;
-
-  if (interval && product.kind !== "recurring") {
-    upsertProduct({ id: product.id, name: product.name, kind: "recurring" });
-  }
-
   upsertPrice({
     vendor: VENDOR,
     vendorId: price.id,
     productId: product.id,
     amountCents: price.unit_amount ?? 0,
-    currency: price.currency,
-    interval: interval === "month" || interval === "year" ? interval : null,
+    currency: currencyOf(price.currency),
+    interval: price.recurring ? priceIntervalOf(price.recurring.interval) : null,
     active: price.active,
   });
 
@@ -193,13 +189,13 @@ export async function saveSubscription(subscription: StripeSubscription): Promis
     vendorId: subscription.id,
     customerId: customer.id,
     priceId: price ? price.id : null,
-    status: subscription.status,
-    currentPeriodEnd: toDateOrNull(subscription.current_period_end),
+    status: subscriptionStatusOf(subscription.status),
+    startedAt: toDate(subscription.start_date ?? subscription.created),
+    trialEndsAt: toDateOrNull(subscription.trial_end),
+    currentPeriodEndsAt: toDateOrNull(subscription.current_period_end),
     canceledAt: toDateOrNull(subscription.canceled_at),
-    startedAt: toDateOrNull(subscription.start_date),
-    trialEnd: toDateOrNull(subscription.trial_end),
-    quantity: item?.quantity,
     endedAt: toDateOrNull(subscription.ended_at),
+    quantity: item?.quantity,
   });
 
   return !known;
@@ -257,6 +253,8 @@ export async function saveCharge(charge: StripeCharge): Promise<boolean> {
 
   // The balance transaction is in the account's own currency. When the
   // buyer paid in another one, its amount is the gross in that currency.
+  // Billing works out the net as gross less fee, which is the net Stripe
+  // has on the balance transaction.
   const result = await recordPayment({
     vendor: VENDOR,
     vendorId: charge.id,
@@ -266,8 +264,7 @@ export async function saveCharge(charge: StripeCharge): Promise<boolean> {
     grossCents: balance.currency === charge.currency ? charge.amount : balance.amount,
     feeCents: balance.fee,
     taxCents: balance.currency === charge.currency ? invoice?.tax ?? 0 : 0,
-    netCents: balance.net,
-    currency: balance.currency,
+    currency: currencyOf(balance.currency),
     description: charge.description ?? (invoice?.number ? `Invoice ${invoice.number}` : ""),
   });
 
@@ -350,12 +347,15 @@ export async function saveRefundsOfCharge(chargeId: string): Promise<number> {
 }
 
 /**
- * Records a payout that reached the bank, once.
+ * Records a payout that reached the bank, once. A payout in any other
+ * status is left for the event that says it was paid.
  *
  * @server
  */
 export async function savePayout(payout: StripePayout): Promise<boolean> {
-  if (payout.status !== "paid") {
+  const status = payoutStatusOf(payout.status);
+
+  if (status !== PayoutStatus.Paid) {
     return false;
   }
 
@@ -365,8 +365,8 @@ export async function savePayout(payout: StripePayout): Promise<boolean> {
     occurredAt: toDate(payout.created),
     arrivalOn: payout.arrival_date ? toDate(payout.arrival_date).toISOString().slice(0, 10) : null,
     amountCents: payout.amount,
-    currency: payout.currency,
-    status: payout.status,
+    currency: currencyOf(payout.currency),
+    status,
   });
 
   return result.isNew;

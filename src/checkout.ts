@@ -10,7 +10,7 @@ import { VENDOR } from "./records";
 async function stripeCustomerId(request: CheckoutRequest): Promise<string> {
   const customer = request.customer;
 
-  if (customer.vendor === VENDOR && customer.vendorId !== "") {
+  if (customer.vendor === VENDOR && customer.vendorId) {
     return customer.vendorId;
   }
 
@@ -32,14 +32,14 @@ function lineItem(request: CheckoutRequest): StripeParams {
   const price = request.price;
   const quantity = request.quantity ?? 1;
 
-  if (price.vendor === VENDOR && price.vendorId !== "") {
+  if (price.vendor === VENDOR && price.vendorId) {
     return { price: price.vendorId, quantity };
   }
 
   return {
     quantity,
     price_data: {
-      currency: price.currency,
+      currency: price.currency.toLowerCase(),
       unit_amount: price.amountCents,
       product_data: { name: request.product.name },
       recurring: price.interval ? { interval: price.interval } : undefined,

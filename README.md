@@ -88,6 +88,7 @@ Every function has the `@server` build tag and returns a promise, except
 | `verifySignature(payload, header, secret, now?)` | Whether a `Stripe-Signature` header signs the payload with the secret, within five minutes of `now`. |
 | `signPayload(payload, secret, at?)` | The `Stripe-Signature` header Stripe would send for a payload. For tests. |
 | `ImportStripeHistoryJob` | A job whose `run()` calls `importHistory()`. |
+| `subscriptionStatusOf(word)`, `payoutStatusOf(word)`, `priceIntervalOf(word)`, `currencyOf(word)` | Billing's enum member for Stripe's word. "Stripe's Words" below has each mapping. These four return a value, not a promise. |
 | `importNow()` | The `@rpc` form of `importHistory()`, for a button on a page. It calls billing's `authorize` first with `BillingAction.Import`, so the `authorize` hook the app passed to billing decides who may import. With no hook it throws a `ForbiddenError`. |
 
 ### checkout
@@ -122,7 +123,9 @@ interface ImportCounts {
 `importHistory` reads customers, products, prices, subscriptions, charges,
 refunds and payouts, 100 to a request, and records each kind oldest first. It
 reads each charge with its balance transaction, so each payment has
-`grossCents`, `feeCents` and `netCents` before billing calls `onPaid`. Only a
+`grossCents` and `feeCents` before billing calls `onPaid`. Billing computes
+`netCents` as `grossCents - feeCents`, which equals the `net` of Stripe's
+balance transaction. Only a
 charge that succeeded becomes a payment, and only a payout whose status is
 `paid` becomes a payout.
 
@@ -131,15 +134,47 @@ fields of Stripe's subscription go to billing's:
 
 | Stripe | billing | |
 |---|---|---|
-| `start_date` | `startedAt` | Unix seconds become a time. With a trial, Stripe's start is the start of the trial. |
-| `trial_end` | `trialEnd` | Null with no trial. |
+| `status` | `status` | Mapped by `subscriptionStatusOf`. |
+| `start_date` | `startedAt` | Unix seconds become a time. With a trial, Stripe's start is the start of the trial. A subscription with no `start_date` takes `created`. |
+| `trial_end` | `trialEndsAt` | Null with no trial. |
+| `current_period_end` | `currentPeriodEndsAt` | When the period that is paid for ends. |
 | `items.data[0].quantity` | `quantity` | The quantity of the first item. An item with no quantity leaves billing's value as it is, which is 1 on a new row. |
 | `canceled_at` | `canceledAt` | When the cancellation was requested. |
 | `ended_at` | `endedAt` | When the subscription ended. Null until then. |
 
 A subscription billing already has is written again on each import with what
-Stripe has now, so one import fills these fields on the subscriptions that
-were recorded before billing had them.
+Stripe has now.
+
+## Stripe's Words
+
+Billing has its own enums and stores no Stripe word. `src/words.ts` has one
+function for each kind of object. Each function throws an error that names
+the word when Stripe sends a word that is not in its table, and the row is
+not written.
+
+| Function | Stripe's word | Billing's member |
+|---|---|---|
+| `subscriptionStatusOf` | `incomplete` | `SubscriptionStatus.Incomplete` |
+| | `incomplete_expired` | `SubscriptionStatus.Canceled` |
+| | `trialing` | `SubscriptionStatus.Trialing` |
+| | `active` | `SubscriptionStatus.Active` |
+| | `past_due` | `SubscriptionStatus.PastDue` |
+| | `unpaid` | `SubscriptionStatus.Unpaid` |
+| | `paused` | `SubscriptionStatus.Paused` |
+| | `canceled` | `SubscriptionStatus.Canceled` |
+| `payoutStatusOf` | `pending` | `PayoutStatus.Pending` |
+| | `in_transit` | `PayoutStatus.InTransit` |
+| | `paid` | `PayoutStatus.Paid` |
+| | `canceled` | `PayoutStatus.Canceled` |
+| | `failed` | `PayoutStatus.Failed` |
+| `priceIntervalOf` | `month` | `PriceInterval.Month` |
+| | `year` | `PriceInterval.Year` |
+| | `day`, `week` | null: billing has no such interval, so the price adds nothing to recurring revenue |
+
+`incomplete_expired` is a subscription whose first payment did not go through
+before Stripe closed the subscription, so billing has it as canceled.
+`currencyOf` writes Stripe's `usd` as `USD`, the form billing stores, and
+`checkout` sends a billing price's currency to Stripe in lower case.
 
 `importHistory` can run again at any time. A record that billing already has
 is not recorded again and calls no hook. It sends only `GET` requests, so a
@@ -175,7 +210,7 @@ with these events:
 | `checkout.session.completed` | The session's subscription, and the charge of its invoice or payment intent as a payment. |
 | `invoice.paid` | The invoice's subscription, and its charge as a payment with the invoice's tax. |
 | `charge.succeeded` | The charge as a payment, with its fee and net from the balance transaction. |
-| `charge.refunded` | Each refund of the charge, and the payment's status. |
+| `charge.refunded` | Each refund of the charge. Billing computes the payment's `refundedCents` and `state` from the refunds. |
 | `customer.subscription.created`, `customer.subscription.updated`, `customer.subscription.deleted` | The subscription with its status, period end, cancel time, start, trial end, quantity and end. |
 | `payout.paid` | The payout. |
 
@@ -191,6 +226,8 @@ the same `db.tx()` as its rows, so when the handler throws, the route answers
 `src/test.ts` answers every Stripe request from recorded response objects. It
 checks signature verification, each webhook event, a duplicate event,
 `importHistory` over two pages of charges with one 429 answer, and `checkout`.
+It calls `subscriptionStatusOf`, `payoutStatusOf` and `priceIntervalOf` with
+every word Stripe documents and with a word Stripe does not document.
 
 ## The `StripeImport` template
 

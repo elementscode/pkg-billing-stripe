@@ -1,7 +1,12 @@
 import { test, equal } from "@elements/app";
 import {
   Payment,
+  PaymentState,
+  PayoutStatus,
+  PriceInterval,
+  ProductKind,
   Subscription,
+  SubscriptionStatus,
   configure as configureBilling,
   findCustomerByVendorId,
   findPaymentByVendorId,
@@ -23,6 +28,18 @@ import { importHistory } from "./import";
 import { StripeEvent, StripeRequest, StripeResponse } from "./models";
 import { signPayload, verifySignature } from "./signature";
 import { handleEvent, receiveWebhook } from "./webhook";
+import { currencyOf, payoutStatusOf, priceIntervalOf, subscriptionStatusOf } from "./words";
+
+/** The message of what the call throws, or "" when it throws nothing. */
+function thrown(call: () => string | null): string {
+  try {
+    call();
+  } catch (error) {
+    return (error as Error).message;
+  }
+
+  return "";
+}
 
 /* Recorded Stripe objects, in the shape API version 2024-06-20 returns.
    Every value is invented. */
@@ -256,7 +273,71 @@ test("billing-stripe", () => {
     });
   });
 
+  test("Stripe's words", () => {
+    test("each of the eight subscription statuses Stripe documents has a billing status", () => {
+      equal(subscriptionStatusOf("incomplete"), SubscriptionStatus.Incomplete);
+      equal(subscriptionStatusOf("incomplete_expired"), SubscriptionStatus.Canceled);
+      equal(subscriptionStatusOf("trialing"), SubscriptionStatus.Trialing);
+      equal(subscriptionStatusOf("active"), SubscriptionStatus.Active);
+      equal(subscriptionStatusOf("past_due"), SubscriptionStatus.PastDue);
+      equal(subscriptionStatusOf("unpaid"), SubscriptionStatus.Unpaid);
+      equal(subscriptionStatusOf("paused"), SubscriptionStatus.Paused);
+      equal(subscriptionStatusOf("canceled"), SubscriptionStatus.Canceled);
+    });
+
+    test("a subscription status Stripe does not document throws", () => {
+      equal(thrown(() => subscriptionStatusOf("on_hold")).includes("on_hold"), true);
+      equal(thrown(() => subscriptionStatusOf("")).includes("does not know"), true);
+      equal(thrown(() => subscriptionStatusOf("pastDue")).includes("does not know"), true);
+    });
+
+    test("each of the five payout statuses Stripe documents has a billing status", () => {
+      equal(payoutStatusOf("pending"), PayoutStatus.Pending);
+      equal(payoutStatusOf("in_transit"), PayoutStatus.InTransit);
+      equal(payoutStatusOf("paid"), PayoutStatus.Paid);
+      equal(payoutStatusOf("canceled"), PayoutStatus.Canceled);
+      equal(payoutStatusOf("failed"), PayoutStatus.Failed);
+    });
+
+    test("a payout status Stripe does not document throws", () => {
+      equal(thrown(() => payoutStatusOf("returned")).includes("returned"), true);
+    });
+
+    test("each of the four price intervals Stripe documents is month, year or none", () => {
+      equal(priceIntervalOf("month"), PriceInterval.Month);
+      equal(priceIntervalOf("year"), PriceInterval.Year);
+      equal(priceIntervalOf("day"), null);
+      equal(priceIntervalOf("week"), null);
+    });
+
+    test("a price interval Stripe does not document throws", () => {
+      equal(thrown(() => priceIntervalOf("quarter")).includes("quarter"), true);
+    });
+
+    test("a currency is written in capitals", () => {
+      equal(currencyOf("usd"), "USD");
+    });
+  });
+
   test("webhook events", () => {
+    test("a subscription event with a status Stripe does not document throws and writes no row", async () => {
+      setUp({
+        ...BY_ID,
+        "GET /v1/subscriptions/sub_S1": { body: { ...SUBSCRIPTION, status: "on_hold" } },
+      });
+
+      let message = "";
+
+      try {
+        await handleEvent(event("evt_1", "customer.subscription.updated", "sub_S1"));
+      } catch (error) {
+        message = (error as Error).message;
+      }
+
+      equal(message.includes("on_hold"), true);
+      equal(findSubscriptionByVendorId("stripe", "sub_S1"), undefined);
+    });
+
     test("charge.succeeded records a payment with gross, fee and net before onPaid", async () => {
       const { paid, stripe } = setUp(BY_ID);
 
@@ -301,7 +382,7 @@ test("billing-stripe", () => {
       const subscription = findSubscriptionByVendorId("stripe", "sub_S1");
 
       equal(changed.length, 1);
-      equal(subscription?.status, "active");
+      equal(subscription?.status, SubscriptionStatus.Active);
       equal(paid.length, 1);
       equal(paid[0].subscriptionId, subscription?.id);
       equal(paid[0].grossCents, 5400);
@@ -309,8 +390,10 @@ test("billing-stripe", () => {
       equal(paid[0].feeCents, 187);
       equal(paid[0].netCents, 5213);
       equal(paid[0].description, "Invoice INV-0001");
-      equal(listProducts()[0].kind, "recurring");
-      equal(listPrices()[0].interval, "month");
+      equal(paid[0].currency, "USD");
+      equal(listProducts()[0].kind, ProductKind.Recurring);
+      equal(listPrices()[0].interval, PriceInterval.Month);
+      equal(listPrices()[0].currency, "USD");
     });
 
     test("checkout.session.completed for a subscription records it and its first payment", async () => {
@@ -353,7 +436,7 @@ test("billing-stripe", () => {
 
       equal(listRefunds().length, 1);
       equal(listRefunds()[0].amountCents, 2000);
-      equal(findPaymentByVendorId("stripe", "ch_C2")?.status, "refunded");
+      equal(findPaymentByVendorId("stripe", "ch_C2")?.state, PaymentState.Refunded);
     });
 
     test("customer.subscription events keep one row and report each change", async () => {
@@ -372,7 +455,10 @@ test("billing-stripe", () => {
       await handleEvent(event("evt_2", "customer.subscription.updated", "sub_S1"));
       await handleEvent(event("evt_3", "customer.subscription.deleted", "sub_S1"));
 
-      equal(changed.map((each) => each.status), ["active", "past_due", "canceled"]);
+      equal(
+        changed.map((each) => each.status),
+        [SubscriptionStatus.Active, SubscriptionStatus.PastDue, SubscriptionStatus.Canceled],
+      );
       equal(listSubscriptions().length, 1);
       equal(listSubscriptions()[0].canceledAt?.getTime(), 1701000000000);
     });
@@ -391,8 +477,8 @@ test("billing-stripe", () => {
 
       const plain = findSubscriptionByVendorId("stripe", "sub_S1");
 
-      equal(plain?.startedAt?.getTime(), 1700000300000);
-      equal(plain?.trialEnd, null);
+      equal(plain?.startedAt.getTime(), 1700000300000);
+      equal(plain?.trialEndsAt, null);
       equal(plain?.quantity, 1);
       equal(plain?.endedAt, null);
 
@@ -404,8 +490,8 @@ test("billing-stripe", () => {
 
       const forTwo = findSubscriptionByVendorId("stripe", "sub_S2");
 
-      equal(forTwo?.startedAt?.getTime(), 1700000300000);
-      equal(forTwo?.trialEnd?.getTime(), 1701209900000);
+      equal(forTwo?.startedAt.getTime(), 1700000300000);
+      equal(forTwo?.trialEndsAt?.getTime(), 1701209900000);
       equal(forTwo?.quantity, 2);
       equal(forTwo?.canceledAt?.getTime(), 1702000000000);
       equal(forTwo?.endedAt?.getTime(), 1703728000000);
@@ -420,6 +506,16 @@ test("billing-stripe", () => {
       equal(listPayouts().length, 1);
       equal(listPayouts()[0].amountCents, 5213);
       equal(listPayouts()[0].arrivalOn, "2023-11-16");
+      equal(listPayouts()[0].status, PayoutStatus.Paid);
+      equal(listPayouts()[0].currency, "USD");
+    });
+
+    test("a payout Stripe has not paid yet is not recorded", async () => {
+      setUp({ ...BY_ID, "GET /v1/payouts/po_P1": { body: { ...PAYOUT, status: "in_transit" } } });
+
+      await handleEvent(event("evt_1", "payout.paid", "po_P1"));
+
+      equal(listPayouts().length, 0);
     });
 
     test("an event of another type is marked and writes nothing", async () => {
@@ -504,7 +600,7 @@ test("billing-stripe", () => {
       equal(paid.map((payment) => payment.vendorId), ["ch_C1", "ch_C2"]);
       equal(paid.map((payment) => payment.feeCents), [187, 88]);
       equal(listCustomers()[0].payments, 2);
-      equal(findPaymentByVendorId("stripe", "ch_C2")?.status, "refunded");
+      equal(findPaymentByVendorId("stripe", "ch_C2")?.state, PaymentState.Refunded);
       equal(findPaymentByVendorId("stripe", "ch_C3"), undefined);
     });
 
@@ -516,12 +612,12 @@ test("billing-stripe", () => {
       const plain = findSubscriptionByVendorId("stripe", "sub_S1");
       const forTwo = findSubscriptionByVendorId("stripe", "sub_S2");
 
-      equal(plain?.startedAt?.getTime(), 1700000300000);
-      equal(plain?.trialEnd, null);
+      equal(plain?.startedAt.getTime(), 1700000300000);
+      equal(plain?.trialEndsAt, null);
       equal(plain?.quantity, 1);
       equal(plain?.endedAt, null);
-      equal(forTwo?.startedAt?.getTime(), 1700000300000);
-      equal(forTwo?.trialEnd?.getTime(), 1701209900000);
+      equal(forTwo?.startedAt.getTime(), 1700000300000);
+      equal(forTwo?.trialEndsAt?.getTime(), 1701209900000);
       equal(forTwo?.quantity, 2);
       equal(forTwo?.canceledAt?.getTime(), 1702000000000);
       equal(forTwo?.endedAt?.getTime(), 1703728000000);
@@ -572,9 +668,9 @@ test("billing-stripe", () => {
     test("a price the app made is sent inline, and the customer is made in Stripe once", async () => {
       const { stripe } = setUp(checkoutAnswers());
 
-      const product = upsertProduct({ name: "Team plan", kind: "recurring" });
-      const price = upsertPrice({ productId: product.id, amountCents: 5000, interval: "month" });
-      const customer = upsertCustomer({ email: "ada@example.com", userId: "u1" });
+      const product = upsertProduct({ name: "Team plan" });
+      const price = upsertPrice({ productId: product.id, amountCents: 5000, interval: PriceInterval.Month });
+      const customer = upsertCustomer({ email: "ada@example.com", userId: "019b0000-0000-7000-8000-000000000001" });
 
       equal(await checkout({ price, product, customer }), "https://checkout.stripe.com/c/pay/cs_9");
 
@@ -585,6 +681,7 @@ test("billing-stripe", () => {
       equal(session.includes("customer=cus_NEW"), true);
       equal(session.includes("line_items[0][price_data][unit_amount]=5000"), true);
       equal(session.includes("line_items[0][price_data][recurring][interval]=month"), true);
+      equal(session.includes("line_items[0][price_data][currency]=usd"), true);
       equal(session.includes("line_items[0][price_data][product_data][name]=Team plan"), true);
       equal(session.includes(`subscription_data[metadata][billingPriceId]=${price.id}`), true);
       equal(session.includes("success_url=https://app.example.com/"), true);
@@ -614,8 +711,8 @@ test("billing-stripe", () => {
     });
 
     test("a subscription made by checkout takes the billing price named in its metadata", async () => {
-      const product = upsertProduct({ name: "Team plan", kind: "recurring" });
-      const price = upsertPrice({ productId: product.id, amountCents: 5000, interval: "month" });
+      const product = upsertProduct({ name: "Team plan" });
+      const price = upsertPrice({ productId: product.id, amountCents: 5000, interval: PriceInterval.Month });
 
       setUp({
         ...BY_ID,
