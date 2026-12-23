@@ -1064,7 +1064,7 @@ test("billing-stripe", () => {
       configure({ secretKey: "sk_test_recorded" }, { fetch: stripe.fetch });
 
       configureBilling({}, {
-        authorize: () => {},
+        authorize: () => true,
         onProductSaved: pushProduct,
         onPriceSaved: pushPrice,
         productUrl,
@@ -1094,7 +1094,7 @@ test("billing-stripe", () => {
       });
 
       configure({ secretKey: "sk_test_recorded" }, { fetch: stripe.fetch });
-      configureBilling({}, { authorize: () => {}, onProductSaved: pushProduct });
+      configureBilling({}, { authorize: () => true, onProductSaved: pushProduct });
 
       const error = await errorOf(() => saveProduct({ name: "Team plan", description: "", features: [], active: true }));
 

@@ -31,6 +31,8 @@ billing.configure(config.billing, {
         requireAdmin();
         break;
     }
+
+    return true;
   },
 
   // Billing's products page writes each product and price to Stripe.
@@ -45,6 +47,11 @@ billing.configure(config.billing, {
 
 app.route("/billing/stripe/*", billingStripeRouter);
 ```
+
+This package has no `authorize` hook of its own. `importNow()` calls billing's
+`authorize`, and billing allows an action only when the app's hook returns
+`true`. A hook that returns nothing, returns `false` or throws refuses the
+action.
 
 The router has one route, `POST /webhook`, which Stripe posts events to. The
 package has no HTML page. The `StripeImport` button is a template, exported
@@ -110,7 +117,7 @@ Every function has the `@server` build tag and returns a promise, except
 | `signPayload(payload, secret, at?)` | The `Stripe-Signature` header Stripe would send for a payload. For tests. |
 | `ImportStripeHistoryJob` | A job whose `run()` calls `importHistory()`. |
 | `subscriptionStatusOf(word)`, `payoutStatusOf(word)`, `priceIntervalOf(word)`, `currencyOf(word)` | Billing's enum member for Stripe's word. "Stripe's Words" below has each mapping. These four return a value, not a promise. |
-| `importNow()` | The `@rpc` form of `importHistory()`, for a button on a page. It calls billing's `authorize` first with `BillingAction.Import`, so the `authorize` hook the app passed to billing decides who may import. With no hook it throws a `ForbiddenError`. |
+| `importNow()` | The `@rpc` form of `importHistory()`, for a button on a page. It calls billing's `authorize` first with `BillingAction.Import`, so the `authorize` hook the app passed to billing decides who may import: it imports only when the hook returns `true`. With no hook it throws a `ForbiddenError`. |
 
 ### checkout
 

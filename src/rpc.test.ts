@@ -27,6 +27,8 @@ test("importNow", () => {
         if (action === BillingAction.Import) {
           throw new Error("not allowed");
         }
+
+        return true;
       },
     });
     configure({ secretKey: "sk_test_x" }, { fetch: emptyStripe });
@@ -40,6 +42,8 @@ test("importNow", () => {
         if (action === BillingAction.Read) {
           throw new Error("not allowed");
         }
+
+        return true;
       },
     });
     configure({ secretKey: "sk_test_x" }, { fetch: emptyStripe });
@@ -49,8 +53,8 @@ test("importNow", () => {
     equal(counts.payments, 0);
   });
 
-  test("it imports when billing's authorize function allows it", async () => {
-    configureBilling({}, { authorize: () => {} });
+  test("it imports when billing's authorize function returns true", async () => {
+    configureBilling({}, { authorize: () => true });
     configure({ secretKey: "sk_test_x" }, { fetch: emptyStripe });
 
     const counts = await importNow();
