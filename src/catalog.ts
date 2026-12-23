@@ -60,7 +60,13 @@ export async function productInStripe(product: Product): Promise<Product> {
     return product;
   }
 
-  const made = await stripePost<StripeProduct>("/v1/products", productParams(product, true));
+  // The key is the billing row's id, so a request sent again for the same
+  // row, after a failure or at the same moment, makes one Stripe product.
+  const made = await stripePost<StripeProduct>(
+    "/v1/products",
+    productParams(product, true),
+    `billing-product-${product.id}`,
+  );
 
   return upsertProduct({ id: product.id, name: product.name, vendor: VENDOR, vendorId: made.id });
 }
@@ -88,14 +94,16 @@ export async function priceInStripe(price: Price): Promise<Price> {
     product = await productInStripe(product);
   }
 
-  const made = await stripePost<StripePrice>("/v1/prices", {
+  const params = {
     product: product.vendorId as string,
     unit_amount: price.amountCents,
     currency: price.currency.toLowerCase(),
     recurring: price.interval ? { interval: price.interval } : undefined,
     active: price.active,
     metadata: { billingPriceId: price.id },
-  });
+  };
+
+  const made = await stripePost<StripePrice>("/v1/prices", params, `billing-price-${price.id}`);
 
   return upsertPrice({
     id: price.id,

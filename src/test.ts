@@ -33,14 +33,14 @@ import {
 } from "@elements/billing";
 import { priceUrl, productUrl, pushPrice, pushProduct } from "./catalog";
 import { checkout, checkoutRequest, confirmCheckout } from "./checkout";
-import { StripeError } from "./client";
+import { StripeError, StripeNotReadyError } from "./client";
 import { StripeNotConfiguredError, configure, isConfigured, isTestMode } from "./configure";
 import { NoStripeCustomerError, portalUrl } from "./portal";
 import { importHistory } from "./import";
-import { StripeEvent, StripeRequest, StripeResponse } from "./models";
+import { RefundProgress, StripeEvent, StripeRequest, StripeResponse } from "./models";
 import { signPayload, verifySignature } from "./signature";
 import { handleEvent, receiveWebhook } from "./webhook";
-import { currencyOf, payoutStatusOf, priceIntervalOf, subscriptionStatusOf } from "./words";
+import { currencyOf, payoutStatusOf, priceIntervalOf, refundProgressOf, subscriptionStatusOf } from "./words";
 
 /** The message of what the call throws, or "" when it throws nothing. */
 function thrown(call: () => string | null): string {
@@ -130,6 +130,7 @@ const REFUND = {
   id: "re_R1",
   created: 1700000600,
   amount: 2000,
+  currency: "usd",
   charge: "ch_C2",
   status: "succeeded",
   balance_transaction: { id: "txn_B3", amount: -2000, fee: 0, net: -2000, currency: "usd" },
@@ -185,6 +186,7 @@ interface Call {
   query: string;
   body: string;
   authorization: string;
+  idempotencyKey: string | undefined;
 }
 
 /**
@@ -205,6 +207,7 @@ function fakeStripe(answers: Record<string, Recorded | Recorded[] | ((call: Call
       query: at < 0 ? "" : decodeURIComponent(rest.slice(at + 1)),
       body: decodeURIComponent(request.body ?? ""),
       authorization: request.headers["Authorization"],
+      idempotencyKey: request.headers["Idempotency-Key"],
     };
 
     calls.push(call);
@@ -340,6 +343,19 @@ test("billing-stripe", () => {
 
     test("a payout status Stripe does not document throws", () => {
       equal(thrown(() => payoutStatusOf("returned")).includes("returned"), true);
+    });
+
+    test("each of the five refund statuses Stripe documents is succeeded, waiting or failed", () => {
+      equal(refundProgressOf("succeeded"), RefundProgress.Succeeded);
+      equal(refundProgressOf(null), RefundProgress.Succeeded);
+      equal(refundProgressOf("pending"), RefundProgress.Waiting);
+      equal(refundProgressOf("requires_action"), RefundProgress.Waiting);
+      equal(refundProgressOf("failed"), RefundProgress.Failed);
+      equal(refundProgressOf("canceled"), RefundProgress.Failed);
+    });
+
+    test("a refund status Stripe does not document throws", () => {
+      equal(thrown(() => refundProgressOf("reversed")).includes("reversed"), true);
     });
 
     test("each of the four price intervals Stripe documents is month, year or none", () => {
@@ -557,6 +573,127 @@ test("billing-stripe", () => {
       equal(listPayouts().length, 0);
     });
 
+    /* That an event which throws is not marked as handled is tested in
+       retry.test.ts, whose tests commit. A test here runs in one
+       transaction, which a caught throw does not undo. */
+
+    test("a charge with no balance transaction yet throws, and charge.updated records its payment", async () => {
+      const { paid } = setUp({
+        ...BY_ID,
+        "GET /v1/charges/ch_C2": [{ body: { ...CHARGE_2, balance_transaction: null } }, { body: CHARGE_2 }],
+      });
+
+      const error = await errorOf(() => handleEvent(event("evt_1", "charge.succeeded", "ch_C2")));
+
+      equal(error instanceof StripeNotReadyError, true);
+      equal(listPayments().length, 0);
+
+      equal(await handleEvent(event("evt_2", "charge.updated", "ch_C2")), true);
+      equal(await handleEvent(event("evt_3", "charge.updated", "ch_C2")), true);
+      equal(paid.length, 1);
+      equal(paid[0].feeCents, 88);
+    });
+
+    test("a refund that is still pending throws, and refund.updated records it after it succeeded", async () => {
+      const pending = { ...REFUND, status: "pending", balance_transaction: null };
+
+      const { stripe } = setUp({
+        ...BY_ID,
+        "GET /v1/refunds": list([pending]),
+        "GET /v1/refunds/re_R1": [{ body: { ...pending, status: "requires_action" } }, { body: REFUND }],
+      });
+
+      await handleEvent(event("evt_1", "charge.succeeded", "ch_C2"));
+
+      const first = await errorOf(() => handleEvent(event("evt_2", "charge.refunded", "ch_C2")));
+      const second = await errorOf(() => handleEvent(event("evt_3", "refund.updated", "re_R1")));
+
+      equal(first instanceof StripeNotReadyError, true);
+      equal(second instanceof StripeNotReadyError, true);
+      equal(listRefunds().length, 0);
+
+      await handleEvent(event("evt_4", "refund.updated", "re_R1"));
+      await handleEvent(event("evt_5", "charge.refund.updated", "re_R1"));
+
+      const refundCalls = stripe.calls.filter((call) => call.path === "/v1/refunds/re_R1");
+
+      equal(refundCalls[0].query.includes("expand[0]=balance_transaction"), true);
+      equal(listRefunds().length, 1);
+      equal(listPayments().length, 1);
+      equal(findPaymentByVendorId("stripe", "ch_C2")?.state, PaymentState.Refunded);
+    });
+
+    test("a refund that failed or was canceled records nothing, and its event is handled", async () => {
+      setUp({
+        ...BY_ID,
+        "GET /v1/refunds": list([
+          { ...REFUND, id: "re_R2", status: "failed", balance_transaction: null },
+          { ...REFUND, id: "re_R3", status: "canceled", balance_transaction: null },
+        ]),
+      });
+
+      equal(await handleEvent(event("evt_1", "charge.refunded", "ch_C2")), true);
+      equal(listRefunds().length, 0);
+    });
+
+    test("a refund of a charge in another currency is recorded in the payment's currency", async () => {
+      // The buyer paid 20.00 euros, which Stripe settled as 21.60 dollars.
+      const euroCharge = {
+        ...CHARGE_2,
+        currency: "eur",
+        balance_transaction: { id: "txn_B2", amount: 2160, fee: 93, net: 2067, currency: "usd" },
+      };
+
+      // Half is refunded: 10.00 euros, which Stripe took back as 10.80 dollars.
+      const euroRefund = {
+        ...REFUND,
+        amount: 1000,
+        currency: "eur",
+        balance_transaction: { id: "txn_B3", amount: -1080, fee: 0, net: -1080, currency: "usd" },
+      };
+
+      setUp({
+        ...BY_ID,
+        "GET /v1/charges/ch_C2": { body: euroCharge },
+        "GET /v1/refunds": [list([{ ...euroRefund, balance_transaction: null }]), list([euroRefund])],
+      });
+
+      // With no balance transaction the amount in dollars is not known yet.
+      const error = await errorOf(() => handleEvent(event("evt_1", "charge.refunded", "ch_C2")));
+
+      equal(error instanceof StripeNotReadyError, true);
+      equal(listRefunds().length, 0);
+
+      await handleEvent(event("evt_2", "charge.refunded", "ch_C2"));
+
+      equal(findPaymentByVendorId("stripe", "ch_C2")?.grossCents, 2160);
+      equal(findPaymentByVendorId("stripe", "ch_C2")?.currency, "USD");
+      equal(listRefunds()[0].amountCents, 1080);
+    });
+
+    test("a subscription with two items throws and writes no row", async () => {
+      const twoItems = { ...SUBSCRIPTION, items: { data: [{ price: PRICE, quantity: 1 }, { price: PRICE, quantity: 3 }] } };
+
+      setUp({ ...BY_ID, "GET /v1/subscriptions/sub_S1": { body: twoItems } });
+
+      const error = await errorOf(() => handleEvent(event("evt_1", "customer.subscription.updated", "sub_S1")));
+
+      equal((error as Error).message.includes("sub_S1 has 2 items"), true);
+      equal(findSubscriptionByVendorId("stripe", "sub_S1"), undefined);
+    });
+
+    test("a price with no unit amount throws and writes no row", async () => {
+      const tiered = { ...SUBSCRIPTION, items: { data: [{ price: { ...PRICE, unit_amount: null }, quantity: 1 }] } };
+
+      setUp({ ...BY_ID, "GET /v1/subscriptions/sub_S1": { body: tiered } });
+
+      const error = await errorOf(() => handleEvent(event("evt_1", "customer.subscription.updated", "sub_S1")));
+
+      equal((error as Error).message.includes("price_M1 has no unit amount"), true);
+      equal(listPrices().length, 0);
+      equal(findSubscriptionByVendorId("stripe", "sub_S1"), undefined);
+    });
+
     test("an event of another type is marked and writes nothing", async () => {
       const { stripe } = setUp(BY_ID);
 
@@ -623,6 +760,7 @@ test("billing-stripe", () => {
         payments: 2,
         refunds: 1,
         payouts: 1,
+        notReady: 0,
       });
 
       const customerCalls = stripe.calls.filter((call) => call.path === "/v1/customers");
@@ -635,9 +773,9 @@ test("billing-stripe", () => {
       equal(stripe.calls.every((call) => call.method === "GET"), true);
       equal(stripe.calls.every((call) => call.authorization === "Bearer sk_test_recorded"), true);
 
-      // Oldest first: the charge of the second page was made first.
-      equal(paid.map((payment) => payment.vendorId), ["ch_C1", "ch_C2"]);
-      equal(paid.map((payment) => payment.feeCents), [187, 88]);
+      // Each page is recorded before the next is read, in Stripe's order.
+      equal(paid.map((payment) => payment.vendorId), ["ch_C2", "ch_C1"]);
+      equal(paid.map((payment) => payment.feeCents), [88, 187]);
       equal(listCustomers()[0].payments, 2);
       equal(findPaymentByVendorId("stripe", "ch_C2")?.state, PaymentState.Refunded);
       equal(findPaymentByVendorId("stripe", "ch_C3"), undefined);
@@ -677,12 +815,39 @@ test("billing-stripe", () => {
         payments: 0,
         refunds: 0,
         payouts: 0,
+        notReady: 0,
       });
 
       equal(paid.length, 2);
       equal(again.paid.length, 0);
       equal(again.changed.length, 0);
       equal(listPayments().length, 2);
+    });
+
+    test("a charge with no balance transaction yet is counted as not ready, and the next import records it", async () => {
+      const waiting = { ...CHARGE_2, balance_transaction: null };
+
+      const { paid } = setUp({
+        ...history(),
+        "GET /v1/charges": [list([waiting, CHARGE]), list([CHARGE_2, CHARGE])],
+        "GET /v1/charges/ch_C2": [{ body: waiting }, { body: CHARGE_2 }],
+      });
+
+      // The charge is not ready, and neither is its refund, which needs the payment.
+      const first = await importHistory();
+
+      equal(first.payments, 1);
+      equal(first.refunds, 0);
+      equal(first.notReady, 2);
+      equal(first.payouts, 1);
+      equal(paid.map((payment) => payment.vendorId), ["ch_C1"]);
+
+      const second = await importHistory();
+
+      equal(second.payments, 1);
+      equal(second.refunds, 1);
+      equal(second.notReady, 0);
+      equal(paid.map((payment) => payment.vendorId), ["ch_C1", "ch_C2"]);
     });
 
     test("since is sent to Stripe as a created filter", async () => {
@@ -726,6 +891,12 @@ test("billing-stripe", () => {
       const paths = stripe.calls.map((call) => `${call.method} ${call.path}`);
 
       equal(paths, ["POST /v1/products", "POST /v1/prices", "POST /v1/customers", "POST /v1/checkout/sessions"]);
+
+      // Each request that makes an object is keyed on its billing row, so
+      // the same request sent twice makes one object in Stripe.
+      equal(stripe.calls[0].idempotencyKey, `billing-product-${product.id}`);
+      equal(stripe.calls[1].idempotencyKey, `billing-price-${price.id}`);
+      equal(stripe.calls[2].idempotencyKey, `billing-customer-${customer?.id}`);
 
       equal(stripe.calls[0].body.includes("name=Team plan"), true);
       equal(stripe.calls[0].body.includes("description=For a small team."), true);
@@ -877,7 +1048,7 @@ test("billing-stripe", () => {
 
   test("confirmCheckout", () => {
     /* Ada chose a price on the pricing page and started a checkout. */
-    async function startedCheckout() {
+    async function startedCheckout(more: Parameters<typeof fakeStripe>[0] = {}) {
       const product = upsertProduct({ name: "Team plan" });
       const price = upsertPrice({ productId: product.id, amountCents: 5000, interval: PriceInterval.Month });
       const plans: PlanChange[] = [];
@@ -893,6 +1064,7 @@ test("billing-stripe", () => {
         },
         "GET /v1/checkout/sessions/cs_test_1": { body: FINISHED_SESSION },
         "GET /v1/checkout/sessions/cs_test_open": { body: { ...FINISHED_SESSION, status: "open", subscription: null, invoice: null } },
+        ...more,
       });
 
       configure({ secretKey: "sk_test_recorded", webhookSecret: "whsec_recorded" }, { fetch: stripe.fetch });
@@ -927,6 +1099,30 @@ test("billing-stripe", () => {
       equal(plans[0].previous, null);
       equal(plans[0].current?.priceId, price.id);
       equal(listPayments().length, 1);
+    });
+
+    test("a finished session whose charge has no balance transaction yet records the plan, and a later event records the payment", async () => {
+      const { price } = await startedCheckout({
+        "GET /v1/charges/ch_C1": [
+          { body: { ...CHARGE, balance_transaction: null } },
+          { body: { ...CHARGE, balance_transaction: null } },
+          { body: CHARGE },
+        ],
+      });
+
+      equal(await confirmCheckout("cs_test_1"), true);
+      equal((await currentPlan(ADA))?.priceId, price.id);
+      equal(listPayments().length, 0);
+
+      const error = await errorOf(() => handleEvent(event("evt_1", "checkout.session.completed", "cs_test_1")));
+
+      equal(error instanceof StripeNotReadyError, true);
+      equal(listPayments().length, 0);
+
+      equal(await handleEvent(event("evt_2", "charge.updated", "ch_C1")), true);
+      equal(listPayments().length, 1);
+      equal(listPayments()[0].feeCents, 187);
+      equal(listSubscriptions().length, 1);
     });
 
     test("confirmCheckout and the webhook record the same checkout once, in either order", async () => {

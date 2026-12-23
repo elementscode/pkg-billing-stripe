@@ -1,4 +1,5 @@
 import { PayoutStatus, PriceInterval, SubscriptionStatus } from "@elements/billing";
+import { RefundProgress } from "./models";
 
 /**
  * Billing has its own enums. Each function here takes the word Stripe uses
@@ -63,6 +64,30 @@ export function payoutStatusOf(word: string): PayoutStatus {
 
     default:
       throw new Error(`@elements/billing-stripe: Stripe gave a payout the status "${word}", which this package does not know.`);
+  }
+}
+
+/**
+ * How far a refund has got, from the status of a Stripe refund. Stripe
+ * documents five words. A refund in a list has no status on some older
+ * objects, and Stripe lists such a refund only after it succeeded.
+ */
+export function refundProgressOf(word: string | null): RefundProgress {
+  switch (word) {
+    case null:
+    case "succeeded":
+      return RefundProgress.Succeeded;
+
+    case "pending":
+    case "requires_action":
+      return RefundProgress.Waiting;
+
+    case "failed":
+    case "canceled":
+      return RefundProgress.Failed;
+
+    default:
+      throw new Error(`@elements/billing-stripe: Stripe gave a refund the status "${word}", which this package does not know.`);
   }
 }
 

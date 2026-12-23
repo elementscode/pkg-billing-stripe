@@ -88,10 +88,15 @@ export interface StripeCharge {
   balance_transaction: Expandable<StripeBalanceTransaction>;
 }
 
+/**
+ * amount is in currency, the currency of the charge. The balance
+ * transaction is in the account's own currency, and its amount is negative.
+ */
 export interface StripeRefund {
   id: string;
   created: number;
   amount: number;
+  currency: string;
   charge: string | null;
   status: string | null;
   balance_transaction: Expandable<StripeBalanceTransaction>;
@@ -158,7 +163,21 @@ export interface StripeEvent {
   data: { object: { id: string } & Record<string, unknown> };
 }
 
-/** How many records of each kind an import added. */
+/**
+ * How far a Stripe refund has got. Succeeded is money back to the buyer,
+ * Waiting is a refund Stripe has not finished, and Failed is a refund that
+ * returned no money.
+ */
+export enum RefundProgress {
+  Succeeded = "succeeded",
+  Waiting = "waiting",
+  Failed = "failed",
+}
+
+/**
+ * How many records of each kind an import added. notReady is the charges
+ * and refunds Stripe has not finished, which the next import reads again.
+ */
 export interface ImportCounts {
   customers: number;
   products: number;
@@ -167,6 +186,7 @@ export interface ImportCounts {
   payments: number;
   refunds: number;
   payouts: number;
+  notReady: number;
 }
 
 /** What importHistory takes. since leaves out records made before it. */

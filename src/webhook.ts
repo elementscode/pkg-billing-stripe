@@ -1,4 +1,4 @@
-import { db } from "@elements/app";
+import { Request, Response, db } from "@elements/app";
 import { recordEvent } from "@elements/billing";
 import { stripeGet } from "./client";
 import { stripeOptions } from "./configure";
@@ -9,6 +9,7 @@ import {
   saveCheckoutSession,
   saveInvoiceWithId,
   savePayout,
+  saveRefundWithId,
   saveRefundsOfCharge,
   saveSubscriptionWithId,
 } from "./records";
@@ -34,12 +35,22 @@ async function apply(event: StripeEvent): Promise<void> {
       await saveInvoiceWithId(id);
       break;
 
+    // Stripe sends charge.updated when it has made the balance transaction
+    // of a charge that succeeded without one.
     case "charge.succeeded":
+    case "charge.updated":
       await saveChargeWithId(id);
       break;
 
     case "charge.refunded":
       await saveRefundsOfCharge(id);
+      break;
+
+    // Stripe sends these when a refund's status changes, such as a pending
+    // refund that succeeded. The object of both events is the refund.
+    case "refund.updated":
+    case "charge.refund.updated":
+      await saveRefundWithId(id);
       break;
 
     case "customer.subscription.created":
@@ -59,7 +70,10 @@ async function apply(event: StripeEvent): Promise<void> {
  * whether it was handled now. An event handled before returns false and
  * changes nothing. The event is marked and its records are written in one
  * transaction, so an event whose handling throws is not marked, and Stripe
- * sends it again.
+ * sends it again. An event about a charge or a refund Stripe has not
+ * finished throws a StripeNotReadyError for that reason: Stripe sends an
+ * event again for up to three days, and the charge is read from Stripe
+ * again each time.
  *
  * @server
  */
@@ -91,4 +105,24 @@ export async function receiveWebhook(payload: Buffer, signature: string | undefi
   await handleEvent(JSON.parse(payload.toString("utf8")) as StripeEvent);
 
   return true;
+}
+
+/**
+ * The route Stripe posts events to. It has no session, so the signature of
+ * the body is checked instead, against the body as it was sent, which
+ * `req.bytes()` returns. A handler that throws answers 500 and Stripe sends
+ * the event again.
+ *
+ * @server
+ */
+export async function webhookRoute(req: Request, res: Response) {
+  const signature = req.headers["stripe-signature"] as string | undefined;
+
+  if (!(await receiveWebhook(req.bytes(), signature))) {
+    res.status(400).send("invalid signature");
+
+    return;
+  }
+
+  return "ok";
 }

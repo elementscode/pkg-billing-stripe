@@ -73,7 +73,6 @@ function configure(opts?: Partial<StripeOptions>, hooks?: StripeHooks): void;
 interface StripeOptions {
   secretKey: string;      // a Stripe secret key or restricted key
   webhookSecret?: string; // the signing secret of the webhook endpoint, "whsec_..."
-  path?: string;          // where the app mounts the router, "/billing/stripe" by default
   appUrl?: string;        // where a buyer returns after a checkout, getAppUrl() by default
 }
 
@@ -102,7 +101,7 @@ Every function has the `@server` build tag and returns a promise, except
 | Function | Result |
 |---|---|
 | `checkout(input)` | Starts a checkout of a billing price for a signed-in user and returns the Stripe Checkout URL. "checkout" below has the input. |
-| `confirmCheckout(sessionId)` | Reads a Checkout Session from Stripe and, when the buyer finished it, records its subscription and payment. Returns whether the buyer finished it. |
+| `confirmCheckout(sessionId)` | Reads a Checkout Session from Stripe and, when the buyer finished it, records its subscription, and its payment when Stripe has made the charge's balance transaction. Returns whether the buyer finished it. |
 | `portalUrl(userId, returnUrl)` | Creates a session of Stripe's billing portal for the user's Stripe customer and returns its URL. In the portal the user changes their card, cancels or changes their subscription and reads their invoices. Throws a `NoStripeCustomerError` for a user who has never started a checkout. |
 | `checkoutRequest(request)` | Creates a Checkout Session for the price and the customer of a billing `CheckoutRequest` and returns its URL. An app that calls billing's `startCheckout` passes it to billing as the `checkout` hook. |
 | `isConfigured()` | Whether a `secretKey` was passed to `configure`. Returns a value, not a promise. |
@@ -111,12 +110,14 @@ Every function has the `@server` build tag and returns a promise, except
 | `productUrl(product)`, `priceUrl(price)` | Billing's `productUrl` and `priceUrl` hooks: the address of the row's page in the Stripe dashboard, or null for a row with no Stripe id. For a test key the address starts with `https://dashboard.stripe.com/test`. These two return a value, not a promise. |
 | `productInStripe(product)`, `priceInStripe(price)` | Creates a billing product or price in Stripe and saves the Stripe id on the billing row. For a row that has a Stripe id, updates the Stripe product's name, description, features and `active`, or the Stripe price's `active`. Returns the billing row. |
 | `importHistory(options?)` | Reads the account's history from Stripe and records it in billing. Returns the number of records it added, by kind. |
-| `handleEvent(event)` | Writes the records of one Stripe event whose signature was verified to billing. Returns false, and writes no row, for an event id it has seen before. |
+| `handleEvent(event)` | Writes the records of one Stripe event whose signature was verified to billing. Returns false, and writes no row, for an event id it has seen before. Throws a `StripeNotReadyError`, and does not mark the event as handled, for a charge or a refund Stripe has not finished. |
+| `StripeNotReadyError` | The error for a charge that succeeded and has no balance transaction yet, and for a refund whose status is `pending` or `requires_action`. |
 | `receiveWebhook(payload, signature)` | Verifies the signature of a webhook body, then calls `handleEvent` with the event in the body. Returns false when the signature is not valid. |
 | `verifySignature(payload, header, secret, now?)` | Whether a `Stripe-Signature` header signs the payload with the secret, within five minutes of `now`. |
 | `signPayload(payload, secret, at?)` | The `Stripe-Signature` header Stripe would send for a payload. For tests. |
 | `ImportStripeHistoryJob` | A job whose `run()` calls `importHistory()`. |
 | `subscriptionStatusOf(word)`, `payoutStatusOf(word)`, `priceIntervalOf(word)`, `currencyOf(word)` | Billing's enum member for Stripe's word. "Stripe's Words" below has each mapping. These four return a value, not a promise. |
+| `refundProgressOf(word)` | The `RefundProgress` member for the status of a Stripe refund. Returns a value, not a promise. |
 | `importNow()` | The `@rpc` form of `importHistory()`, for a button on a page. It calls billing's `authorize` first with `BillingAction.Import`, so the `authorize` hook the app passed to billing decides who may import: it imports only when the hook returns `true`. With no hook it throws a `ForbiddenError`. |
 
 ### checkout
@@ -139,7 +140,12 @@ interface CheckoutInput {
 `checkout` finds or adds the billing customer whose `userId` is the user's id.
 The first time that customer checks out, `checkout` creates a Stripe customer
 and saves the Stripe customer id on the billing customer. Each later checkout
-of the same user sends the saved Stripe customer id.
+of the same user sends the saved Stripe customer id. The request that creates
+the Stripe customer has the `Idempotency-Key` header
+`billing-customer-<billing customer id>`. Stripe keeps a key for 24 hours and
+answers a second request that has the same key and the same values with the
+customer the first request made, so two checkouts one user starts at the same
+moment create one Stripe customer.
 
 A price with an `interval` starts a subscription, and a price without one is
 paid once. A billing price that has no Stripe id is created in Stripe by its
@@ -195,7 +201,15 @@ machine has no URL Stripe can post a webhook to, so on a development machine
 `confirmCheckout` and the webhook write the same rows from what each reads
 from Stripe. An app can call both, in either order and any number of times:
 the subscription and the payment are recorded once and `onPlanChanged` is
-called once. `confirmCheckout` returns false and writes no row for a session
+called once.
+
+Stripe makes a charge's balance transaction, which has the fee, a short time
+after the buyer pays. When the session's charge has no balance transaction
+yet, `confirmCheckout` records the subscription, records no payment and
+returns true. The webhook records the payment, or the next `importHistory`
+does on a machine Stripe cannot post to.
+
+`confirmCheckout` returns false and writes no row for a session
 the buyer has not finished, for an id Stripe does not know, and for text that
 is not a session id.
 
@@ -230,7 +244,11 @@ Stripe:
 | Archive or restore a price | `POST /v1/prices/<id>` with `active`. Stripe never changes the amount of a price, so the page has no way to change one. |
 
 The request is sent inside the `db.tx()` that writes the billing row. When
-Stripe refuses the request, the billing row is not written.
+Stripe refuses the request, the billing row is not written. A request that
+creates a product or a price has the `Idempotency-Key` header
+`billing-product-<billing product id>` or `billing-price-<billing price id>`,
+so the same request sent twice for one billing row within 24 hours creates
+one object in Stripe.
 
 Each product and price that has a Stripe id shows an "Open in Stripe" link on
 the page. The link opens the product or the price in the Stripe dashboard, in
@@ -257,17 +275,34 @@ interface ImportCounts {
   payments: number;
   refunds: number;
   payouts: number;
+  notReady: number;
 }
 ```
 
 `importHistory` reads customers, products, prices, subscriptions, charges,
-refunds and payouts, 100 to a request, and records each kind oldest first. It
+refunds and payouts, in that order. It reads each kind 100 to a request, the
+newest first as Stripe lists them, and records the 100 objects of one answer
+before it sends the next request. It
 reads each charge with its balance transaction, so each payment has
 `grossCents` and `feeCents` before billing calls `onPaid`. Billing computes
 `netCents` as `grossCents - feeCents`, which equals the `net` of Stripe's
 balance transaction. Only a
 charge that succeeded becomes a payment, and only a payout whose status is
 `paid` becomes a payout.
+
+A charge that succeeded and has no balance transaction yet, and a refund
+whose status is `pending` or `requires_action`, are not recorded and are
+counted in `notReady`. The next `importHistory` reads them again.
+
+A refund is recorded in the currency of its payment. When the buyer paid in a
+currency other than the account's, the payment's `grossCents` and the
+refund's `amountCents` are both the amounts of Stripe's balance transactions,
+in the account's currency.
+
+Billing stores one amount for a price and one price and quantity for a
+subscription. A Stripe price with no `unit_amount`, such as a tiered price,
+and a Stripe subscription that does not have exactly one item are refused
+with an error that names the Stripe id, in the import and in the webhook.
 
 The webhook and `importHistory` write a subscription the same way. These
 fields of Stripe's subscription go to billing's:
@@ -278,7 +313,7 @@ fields of Stripe's subscription go to billing's:
 | `start_date` | `startedAt` | Unix seconds become a time. With a trial, Stripe's start is the start of the trial. A subscription with no `start_date` takes `created`. |
 | `trial_end` | `trialEndsAt` | Null with no trial. |
 | `current_period_end` | `currentPeriodEndsAt` | When the period that is paid for ends. |
-| `items.data[0].quantity` | `quantity` | The quantity of the first item. An item with no quantity leaves billing's value as it is, which is 1 on a new row. |
+| `items.data[0].quantity` | `quantity` | The quantity of the subscription's one item. An item with no quantity leaves billing's value as it is, which is 1 on a new row. |
 | `canceled_at` | `canceledAt` | When the cancellation was requested. |
 | `ended_at` | `endedAt` | When the subscription ended. Null until then. |
 
@@ -310,6 +345,9 @@ not written.
 | `priceIntervalOf` | `month` | `PriceInterval.Month` |
 | | `year` | `PriceInterval.Year` |
 | | `day`, `week` | null: billing has no such interval, so the price adds nothing to recurring revenue |
+| `refundProgressOf` | `succeeded`, or no status | `RefundProgress.Succeeded`: the refund is recorded |
+| | `pending`, `requires_action` | `RefundProgress.Waiting`: a `StripeNotReadyError` |
+| | `failed`, `canceled` | `RefundProgress.Failed`: no money was returned, so nothing is recorded |
 
 `incomplete_expired` is a subscription whose first payment did not go through
 before Stripe closed the subscription, so billing has it as canceled.
@@ -335,7 +373,7 @@ app.cron("every day at 3am", "stripe import", () => new ImportStripeHistoryJob()
 
 | Route | What it does |
 |---|---|
-| `POST <path>/webhook` | Receives a Stripe event. It has no session and checks the `Stripe-Signature` header against `webhookSecret`. |
+| `POST /webhook`, under the path the app mounts the router at | Receives a Stripe event. It has no session and checks the `Stripe-Signature` header against `webhookSecret`. |
 
 The route computes the HMAC-SHA256 of the timestamp, a dot and the request
 body as it was sent, and compares the result to the header with a
@@ -349,8 +387,9 @@ with these events:
 |---|---|
 | `checkout.session.completed` | The session's subscription, written to the billing customer who started the checkout, and the charge of its invoice or payment intent as a payment. |
 | `invoice.paid` | The invoice's subscription, and its charge as a payment with the invoice's tax. |
-| `charge.succeeded` | The charge as a payment, with its fee and net from the balance transaction. |
+| `charge.succeeded`, `charge.updated` | The charge as a payment, with its fee and net from the balance transaction. Stripe sends `charge.updated` when it has made the balance transaction of a charge that succeeded without one. |
 | `charge.refunded` | Each refund of the charge. Billing computes the payment's `refundedCents` and `state` from the refunds. |
+| `refund.updated`, `charge.refund.updated` | The refund the event names, when its status is `succeeded`. Stripe sends one of them when a pending refund succeeds or fails. |
 | `customer.subscription.created`, `customer.subscription.updated`, `customer.subscription.deleted` | The subscription with its status, period end, cancel time, start, trial end, quantity and end. |
 | `payout.paid` | The payout. |
 
@@ -361,6 +400,17 @@ several events is recorded as one payment. The event is marked as handled in
 the same `db.tx()` as its rows, so when the handler throws, the route answers
 500, no row is written, and Stripe sends the event again.
 
+An event that cannot be applied yet is answered the same way. A charge that
+succeeded can reach the webhook before Stripe has made its balance
+transaction, which has the fee, and a refund can be `pending`. The handler
+throws a `StripeNotReadyError`, the event is not marked as handled, and the
+route answers 500. Stripe sends an event that was answered with an error
+again for up to three days, and each delivery reads the charge or the refund
+from Stripe again, so the payment is recorded with its fee by a later
+delivery or by the `charge.updated` event. A refund that failed or was
+canceled returned no money: its event is marked as handled and no refund is
+recorded.
+
 ## Tests
 
 `src/test.ts` answers every Stripe request from recorded response objects. It
@@ -368,8 +418,15 @@ checks signature verification, each webhook event, a duplicate event,
 `importHistory` over two pages of charges with one 429 answer, `checkout`,
 `confirmCheckout` before and after the webhook, `portalUrl`, each function with
 no `secretKey`, and a product and a price created and updated in Stripe.
-It calls `subscriptionStatusOf`, `payoutStatusOf` and `priceIntervalOf` with
-every word Stripe documents and with a word Stripe does not document.
+It calls `subscriptionStatusOf`, `payoutStatusOf`, `priceIntervalOf` and
+`refundProgressOf` with every word Stripe documents and with a word Stripe
+does not document.
+
+`src/retry.test.ts` has the `@test tx=false` build tag, so its tests commit.
+It checks that an event about a charge with no balance transaction, or about
+a pending refund, is not marked as handled, and that the same event delivered
+again records the payment or the refund. Each test deletes the rows it
+committed.
 
 ## The `StripeImport` template
 

@@ -1,10 +1,10 @@
 import { ValidationError, db, getAppUrl } from "@elements/app";
 import { CheckoutRequest, findPrice, findProduct, upsertCustomer } from "@elements/billing";
 import { priceInStripe } from "./catalog";
-import { StripeError, stripeGet, stripePost } from "./client";
+import { StripeError, StripeNotReadyError, stripeGet, stripePost } from "./client";
 import { requireConfigured, stripeOptions } from "./configure";
 import { CheckoutInput, StripeCheckoutSession, StripeCustomer } from "./models";
-import { VENDOR, saveCheckoutSession } from "./records";
+import { VENDOR, saveCheckoutPayment, saveCheckoutSubscription } from "./records";
 
 /* What Stripe replaces with the session's id in a success URL. */
 const SESSION_ID = "{CHECKOUT_SESSION_ID}";
@@ -22,11 +22,15 @@ async function stripeCustomerId(request: CheckoutRequest): Promise<string> {
     return customer.vendorId;
   }
 
-  const made = await stripePost<StripeCustomer>("/v1/customers", {
+  // Two checkouts one user starts at the same moment both get here. The
+  // key makes Stripe answer both with one customer.
+  const params = {
     email: customer.email || undefined,
     name: customer.name || undefined,
     metadata: { billingCustomerId: customer.id },
-  });
+  };
+
+  const made = await stripePost<StripeCustomer>("/v1/customers", params, `billing-customer-${customer.id}`);
 
   upsertCustomer({ id: customer.id, vendor: VENDOR, vendorId: made.id });
 
@@ -126,7 +130,9 @@ export async function checkout(input: CheckoutInput): Promise<string> {
  * records its subscription and payment now. Returns whether the session was
  * finished. The page the buyer lands on after a checkout calls it with the
  * `session_id` of its URL, so the user's plan is there without waiting for
- * the webhook, and on a machine Stripe's webhook cannot reach. It writes
+ * the webhook, and on a machine Stripe's webhook cannot reach. A payment
+ * whose fee Stripe has not worked out yet is not recorded by this call: the
+ * webhook or the next import records it. It writes
  * only what it reads back from Stripe, and the webhook writes the same
  * rows, so calling both, in either order and any number of times, records
  * everything once.
@@ -160,8 +166,21 @@ export async function confirmCheckout(sessionId: string): Promise<boolean> {
   }
 
   await db.tx(async () => {
-    await saveCheckoutSession(session);
+    await saveCheckoutSubscription(session);
   });
+
+  // Stripe makes a charge's balance transaction, which has the fee, a short
+  // time after the buyer pays. Until then the payment is left to the
+  // webhook, which Stripe sends again until the payment is recorded.
+  try {
+    await db.tx(async () => {
+      await saveCheckoutPayment(session);
+    });
+  } catch (error) {
+    if (!(error instanceof StripeNotReadyError)) {
+      throw error;
+    }
+  }
 
   return true;
 }

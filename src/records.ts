@@ -19,9 +19,10 @@ import {
   upsertProduct,
   upsertSubscription,
 } from "@elements/billing";
-import { StripeError, stripeGet, stripeList } from "./client";
-import { currencyOf, payoutStatusOf, priceIntervalOf, subscriptionStatusOf } from "./words";
+import { StripeNotReadyError, stripeGet, stripeList } from "./client";
+import { currencyOf, payoutStatusOf, priceIntervalOf, refundProgressOf, subscriptionStatusOf } from "./words";
 import {
+  RefundProgress,
   StripeBalanceTransaction,
   StripeCharge,
   StripeCheckoutSession,
@@ -154,11 +155,17 @@ export async function savePrice(price: StripePrice): Promise<boolean> {
     throw new Error(`@elements/billing-stripe: the product of price ${price.id} was not saved.`);
   }
 
+  // A tiered price, or one whose buyer names the amount, has no unit amount.
+  // Billing has one amount for a price, so such a price cannot be stored.
+  if (price.unit_amount === null || price.unit_amount === undefined) {
+    throw new Error(`@elements/billing-stripe: the price ${price.id} has no unit amount, so billing cannot store it.`);
+  }
+
   upsertPrice({
     vendor: VENDOR,
     vendorId: price.id,
     productId: product.id,
-    amountCents: price.unit_amount ?? 0,
+    amountCents: price.unit_amount,
     currency: currencyOf(price.currency),
     interval: price.recurring ? priceIntervalOf(price.recurring.interval) : null,
     active: price.active,
@@ -175,15 +182,23 @@ export async function savePrice(price: StripePrice): Promise<boolean> {
  * @server
  */
 export async function saveSubscription(subscription: StripeSubscription): Promise<boolean> {
+  // Billing has one price and one quantity for a subscription. A
+  // subscription with more items would be stored with part of its amount.
+  if (subscription.items.data.length !== 1) {
+    throw new Error(
+      `@elements/billing-stripe: the subscription ${subscription.id} has ${subscription.items.data.length} items, ` +
+      "and billing stores a subscription with one.",
+    );
+  }
+
   const known = findSubscriptionByVendorId(VENDOR, subscription.id);
   const customer = await customerFor(subscription.customer);
   const item = subscription.items.data[0];
-  const stripePrice = item?.price;
   let price = priceWithId(subscription.metadata?.billingPriceId);
 
-  if (!price && stripePrice) {
-    await savePrice(stripePrice);
-    price = findPriceByVendorId(VENDOR, stripePrice.id);
+  if (!price) {
+    await savePrice(item.price);
+    price = findPriceByVendorId(VENDOR, item.price.id);
   }
 
   await upsertSubscription({
@@ -197,7 +212,7 @@ export async function saveSubscription(subscription: StripeSubscription): Promis
     currentPeriodEndsAt: toDateOrNull(subscription.current_period_end),
     canceledAt: toDateOrNull(subscription.canceled_at),
     endedAt: toDateOrNull(subscription.ended_at),
-    quantity: item?.quantity,
+    quantity: item.quantity,
   });
 
   return !known;
@@ -233,20 +248,26 @@ function expanded<T>(value: string | T | null): T | undefined {
  * Records a charge as a payment, once. The charge must come with its
  * balance transaction and invoice expanded, because the fee is on the
  * balance transaction, and billing's `onPaid` is called with gross, fee and
- * net. A charge that did not succeed, or whose balance transaction Stripe
- * has not made yet, is left for a later event or import.
+ * net. A charge that did not succeed is no payment and is left out. A
+ * charge that succeeded and whose balance transaction Stripe has not made
+ * yet throws a StripeNotReadyError, so its caller does not count the charge
+ * as done.
  *
  * @server
  */
 export async function saveCharge(charge: StripeCharge): Promise<boolean> {
-  const balance = expanded<StripeBalanceTransaction>(charge.balance_transaction);
-
-  if (charge.status !== "succeeded" || !balance) {
+  if (charge.status !== "succeeded") {
     return false;
   }
 
   if (findPaymentByVendorId(VENDOR, charge.id)) {
     return false;
+  }
+
+  const balance = expanded<StripeBalanceTransaction>(charge.balance_transaction);
+
+  if (!balance) {
+    throw new StripeNotReadyError(`Stripe has not made the balance transaction of the charge ${charge.id}`);
   }
 
   const invoice = expanded<StripeInvoice>(charge.invoice);
@@ -336,12 +357,32 @@ function tieCustomer(session: StripeCheckoutSession): void {
  * @server
  */
 export async function saveCheckoutSession(session: StripeCheckoutSession): Promise<void> {
+  await saveCheckoutSubscription(session);
+  await saveCheckoutPayment(session);
+}
+
+/**
+ * Writes the subscription a finished checkout session made, on the billing
+ * customer the session was started for.
+ *
+ * @server
+ */
+export async function saveCheckoutSubscription(session: StripeCheckoutSession): Promise<void> {
   tieCustomer(session);
 
   if (session.subscription) {
     await saveSubscriptionWithId(session.subscription);
   }
+}
 
+/**
+ * Records the payment of a finished checkout session. It throws a
+ * StripeNotReadyError while Stripe has not made the balance transaction of
+ * the session's charge.
+ *
+ * @server
+ */
+export async function saveCheckoutPayment(session: StripeCheckoutSession): Promise<void> {
   if (session.invoice) {
     await saveInvoiceWithId(session.invoice);
   }
@@ -365,14 +406,27 @@ async function paymentFor(chargeId: string): Promise<Payment | undefined> {
 
 /**
  * Records a refund, once. The refund comes with its balance transaction
- * expanded when Stripe gave part of its fee back: that fee is negative
- * there. A refund that did not succeed is left out.
+ * expanded: the fee Stripe gave back is negative there, and so is the
+ * refund's amount in the account's own currency. A refund that failed or
+ * was canceled returned no money and is left out. A refund Stripe has not
+ * finished throws a StripeNotReadyError, so its caller does not count the
+ * refund as done.
  *
  * @server
  */
 export async function saveRefund(refund: StripeRefund): Promise<boolean> {
-  if (!refund.charge || (refund.status !== null && refund.status !== "succeeded")) {
+  if (!refund.charge) {
     return false;
+  }
+
+  const progress = refundProgressOf(refund.status);
+
+  if (progress === RefundProgress.Failed) {
+    return false;
+  }
+
+  if (progress === RefundProgress.Waiting) {
+    throw new StripeNotReadyError(`the refund ${refund.id} is ${refund.status} in Stripe`);
   }
 
   const payment = await paymentFor(refund.charge);
@@ -388,11 +442,38 @@ export async function saveRefund(refund: StripeRefund): Promise<boolean> {
     vendorId: refund.id,
     paymentId: payment.id,
     occurredAt: toDate(refund.created),
-    amountCents: refund.amount,
+    amountCents: refundCents(refund, payment, balance),
     feeRefundedCents: balance && balance.fee < 0 ? -balance.fee : 0,
   });
 
   return result.isNew;
+}
+
+/* The refund's amount in the currency of its payment. A payment is stored
+   in the account's own currency. When the buyer paid in another one, the
+   refund's own amount is in the buyer's currency, and the amount in the
+   account's currency is on the refund's balance transaction, as a negative
+   number. */
+function refundCents(refund: StripeRefund, payment: Payment, balance: StripeBalanceTransaction | undefined): number {
+  if (currencyOf(refund.currency) === payment.currency) {
+    return refund.amount;
+  }
+
+  if (!balance) {
+    throw new StripeNotReadyError(`Stripe has not made the balance transaction of the refund ${refund.id}`);
+  }
+
+  return -balance.amount;
+}
+
+/**
+ * Reads a refund from Stripe with its balance transaction and records it,
+ * once.
+ *
+ * @server
+ */
+export async function saveRefundWithId(refundId: string): Promise<boolean> {
+  return await saveRefund(await stripeGet<StripeRefund>(`/v1/refunds/${refundId}`, { expand: ["balance_transaction"] }));
 }
 
 /**
@@ -441,9 +522,4 @@ export async function savePayout(payout: StripePayout): Promise<boolean> {
   });
 
   return result.isNew;
-}
-
-/** Whether an error is Stripe saying it has no such object. */
-export function isMissing(error: unknown): boolean {
-  return error instanceof StripeError && error.status === 404;
 }

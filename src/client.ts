@@ -22,6 +22,19 @@ export class StripeError extends Error {
   }
 }
 
+/**
+ * Stripe has an object but has not finished it: a charge with no balance
+ * transaction yet, or a refund that is still pending. The webhook lets the
+ * error through, so the event is not marked as handled and Stripe sends it
+ * again. The import counts the object and reads it again on its next run.
+ */
+export class StripeNotReadyError extends Error {
+  constructor(what: string) {
+    super(`@elements/billing-stripe: ${what}, so it is not recorded yet.`);
+    this.name = "StripeNotReadyError";
+  }
+}
+
 function addPairs(pairs: string[], name: string, value: StripeValue | undefined): void {
   if (value === undefined) {
     return;
@@ -71,7 +84,7 @@ function retryAfter(response: StripeResponse): number {
   return 1000;
 }
 
-async function send(method: string, path: string, params: StripeParams): Promise<unknown> {
+async function send(method: string, path: string, params: StripeParams, idempotencyKey?: string): Promise<unknown> {
   requireConfigured();
 
   const key = stripeOptions().secretKey;
@@ -88,6 +101,10 @@ async function send(method: string, path: string, params: StripeParams): Promise
 
   if (!isGet) {
     headers["Content-Type"] = "application/x-www-form-urlencoded";
+  }
+
+  if (idempotencyKey) {
+    headers["Idempotency-Key"] = idempotencyKey;
   }
 
   // Stripe answers 429 when requests come too fast. The request is sent
@@ -121,17 +138,20 @@ export async function stripeGet<T>(path: string, params: StripeParams = {}): Pro
 }
 
 /**
- * Creates or changes an object in Stripe.
+ * Creates or changes an object in Stripe. A request that creates an object
+ * passes an idempotency key, which Stripe keeps for 24 hours: a second
+ * request with the same key and the same values is answered with the object
+ * the first one made, so two requests make one object.
  *
  * @server
  */
-export async function stripePost<T>(path: string, params: StripeParams = {}): Promise<T> {
-  return await send("POST", path, params) as T;
+export async function stripePost<T>(path: string, params: StripeParams = {}, idempotencyKey?: string): Promise<T> {
+  return await send("POST", path, params, idempotencyKey) as T;
 }
 
 /**
- * Reads every object of a list, page by page, and returns them oldest
- * first. Stripe lists the newest first, 100 to a page, and the next page
+ * Reads every object of a short list, such as the refunds of one charge,
+ * page by page, and returns them oldest first. Stripe lists the newest first, 100 to a page, and the next page
  * starts after the last id of the one before.
  *
  * @server
@@ -153,4 +173,34 @@ export async function stripeList<T extends { id: string }>(path: string, params:
   }
 
   return all.reverse();
+}
+
+/**
+ * Calls `each` with every object of a list, one page at a time, and reads
+ * the next page only after the page before is done, so only one page of 100
+ * objects is in memory. The objects come in Stripe's order, the newest
+ * first.
+ *
+ * @server
+ */
+export async function stripeEach<T extends { id: string }>(
+  path: string,
+  params: StripeParams,
+  each: (object: T) => void | Promise<void>,
+): Promise<void> {
+  let after: string | undefined;
+
+  while (true) {
+    const page = await stripeGet<StripeList<T>>(path, { limit: 100, ...params, starting_after: after });
+
+    for (const object of page.data) {
+      await each(object);
+    }
+
+    if (!page.has_more || page.data.length === 0) {
+      break;
+    }
+
+    after = page.data[page.data.length - 1].id;
+  }
 }
