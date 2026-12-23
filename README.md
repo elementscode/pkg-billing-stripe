@@ -5,55 +5,24 @@ and billing portal sessions, creates billing's products and prices in Stripe,
 receives Stripe's webhook events and imports an account's history. It calls
 the Stripe REST API with `fetch` and has no tables: it writes billing's tables
 by calling the functions `@elements/billing` exports, with `stripe` as the
-`vendor` of every row. Install `@elements/billing` first.
+`vendor` of every row.
 
-## The `index.ts` edits
+## Add to an App
 
-The `configure` call goes in the app's `setup/packages.ts`, which every process runs: the web server, the job
-worker and tests. The routes go in `index.ts`.
+Each block below is copied from the `saas` reference app, where the build
+type checks it.
 
-```ts
-import * as billing from "@elements/billing";
-import * as billingStripe from "@elements/billing-stripe";
-import { router as billingStripeRouter } from "@elements/billing-stripe/router";
+### Install
 
-billingStripe.configure(config.billingStripe);
-
-billing.configure(config.billing, {
-  authorize: (action) => {
-    switch (action) {
-      case billing.BillingAction.Read:
-        requireFinance();
-        break;
-
-      case billing.BillingAction.Import:
-      case billing.BillingAction.ManageCatalog:
-        requireAdmin();
-        break;
-    }
-
-    return true;
-  },
-
-  // Billing's products page writes each product and price to Stripe.
-  onProductSaved: billingStripe.pushProduct,
-  onPriceSaved: billingStripe.pushPrice,
-  productUrl: billingStripe.productUrl,
-  priceUrl: billingStripe.priceUrl,
-});
-
-app.route("/billing/stripe/*", billingStripeRouter);
+```bash Terminal
+elements install @elements/billing-stripe
 ```
 
-This package has no `authorize` hook of its own. `importNow()` calls billing's
-`authorize`, and billing allows an action only when the app's hook returns
-`true`. A hook that returns nothing, returns `false` or throws refuses the
-action.
+`@elements/billing` is a peer dependency, so `elements install` installs
+billing too when the app does not have it. Add billing to the app first,
+from the "Add to an App" section of its README.
 
-The router has one route, `POST /webhook`, which Stripe posts events to. The
-package has no HTML page. The `StripeImport` button is a template, exported
-as `@elements/billing-stripe/templates/stripe-import`, that an app puts in a
-page of its own.
+### Config Keys
 
 ```jsoc config.jsoc
 billingStripe: {
@@ -62,7 +31,200 @@ billingStripe: {
 },
 ```
 
+The app builds and starts in development with both keys empty. With no
+`secretKey`, `isConfigured()` returns false, billing's products page saves
+its rows in billing only, and `checkout`, `confirmCheckout`, `portalUrl` and
+the import throw a `StripeNotConfiguredError`, which the app catches to show
+its own page. To check out in development, put a Stripe test key, which
+starts with `sk_test_`, in `config/env/development.env` as
+`STRIPE_SECRET_KEY`.
+
+Production needs both values, set in the deploy machine's environment.
+`STRIPE_SECRET_KEY` is the secret key or a restricted key from the API keys
+page of the Stripe dashboard. `STRIPE_WEBHOOK_SECRET` is the signing secret,
+which starts with `whsec_`, that the Stripe dashboard shows for the webhook
+endpoint added at `<app url>/billing/stripe/webhook`. "Routes" below lists
+the events to choose for the endpoint.
+
+### The `configure` Call
+
+The call goes in the app's `setup/packages.ts`, which the web server, the job
+worker and the tests all run.
+
+```ts setup/packages.ts
+import config from "#config";
+import * as billingStripe from "@elements/billing-stripe";
+
+billingStripe.configure(config.billingStripe);
+```
+
+### Routes and Menu Entries
+
+The package has one router, with one route: `POST /webhook`, which Stripe
+posts events to. The app mounts the router in `index.ts`.
+
+```ts index.ts
+import { router as billingStripeRouter } from "@elements/billing-stripe/router";
+
+app.route("/billing/stripe/*", billingStripeRouter);
+```
+
+The webhook has no session and checks Stripe's signature. An app whose
+middleware sends every signed-out request to sign in lists the webhook's path
+with its public paths, as `app/shared/routes.ts` of the `saas` app does:
+
+```ts app/shared/routes.ts
+const PUBLIC = [
+  "/billing/stripe/webhook",
+];
+```
+
+The package has no page, so it adds no menu entry. It has one template, a
+button that imports the Stripe account's history and then lists what it
+added. The setup page of the `saas` app shows the button:
+
+```ehtml app/pages/setup/template.ehtml
+import { StripeImport } from "@elements/billing-stripe/templates/stripe-import";
+
+<StripeImport disabled={!progress.hasStripeKey || (!hasChart && state.saved === 0)} />
+```
+
+`disabled` is optional, and the expression is the app's own: the app turns
+the button off until it has a Stripe key and a chart of accounts.
+
+### Hooks
+
+The package's one hook, `fetch`, replaces the global `fetch` for every
+request to Stripe. The package's tests pass it, and an app does not.
+
+The package connects to `@elements/billing` through four hooks of billing.
+The app passes a function of this package for each one, so a product or
+price saved on billing's products page is created or changed in Stripe, and
+the page links each row to its page in the Stripe dashboard.
+
+```ts setup/packages.ts
+import * as billing from "@elements/billing";
+import * as billingStripe from "@elements/billing-stripe";
+import { authorizeBilling } from "#app/shared/guard";
+
+billing.configure(config.billing, {
+  authorize: authorizeBilling,
+  onProductSaved: billingStripe.pushProduct,
+  onPriceSaved: billingStripe.pushPrice,
+  productUrl: billingStripe.productUrl,
+  priceUrl: billingStripe.priceUrl,
+});
+```
+
+The package has no `authorize` hook of its own. The import button calls
+billing's `authorize` hook with `BillingAction.Import`, and imports only when
+the hook returns `true`.
+
+Every record the package writes goes through billing, so billing's `onPaid`,
+`onRefunded`, `onPayout`, `onPayoutChanged` and `onPlanChanged` hooks report
+each Stripe payment, refund, payout and plan change to the app. The README
+of `@elements/billing` has an example of each.
+
+### Checkout and the Billing Portal
+
+The app writes the pages that sell a plan, and calls three functions of this
+package from them.
+
+`checkout` starts a Stripe Checkout session for a billing price and returns
+the address to send the buyer to. The call below is from
+`app/shared/checkout.ts` of the `saas` app. `user` is the signed-in user,
+`appUrl` is the app's function that puts the app's address before a path,
+and `TRIAL_DAYS` and `pricingPath` are the app's own.
+
+```ts app/shared/checkout.ts
+const url = await billingStripe.checkout({
+  userId: user.id,
+  email: user.email,
+  name: user.name,
+  priceId,
+  trialDays: TRIAL_DAYS,
+  successUrl: appUrl("/checkout/thanks"),
+  cancelUrl: appUrl(pricingPath(priceId)),
+});
+```
+
+`confirmCheckout` asks Stripe whether the buyer finished a session and has
+billing record the session's subscription and payment. A development machine
+has no address Stripe can post a webhook to, so the page at `successUrl`
+calls `confirmCheckout` with the `session_id` of its address, then reads the
+plan from billing. The function and the page are from the `saas` app.
+
+```ts app/shared/checkout.ts
+/** @server */
+export async function confirmPurchase(sessionId: string): Promise<boolean> {
+  if (sessionId === "" || !billingStripe.isConfigured()) {
+    return false;
+  }
+
+  return await billingStripe.confirmCheckout(sessionId);
+}
+```
+
+```ts app/pages/checkout/thanks/index.ts
+const confirmed = await confirmPurchase(String(req.query.session_id ?? ""));
+const plan = await billing.currentPlan(user.id);
+```
+
+`portalUrl` returns the address of Stripe's billing portal for a user, where
+the user changes their card, changes or cancels their subscription and reads
+their invoices. The `@rpc` function below is from
+`app/pages/account/home/rpc.ts` of the `saas` app. A user who never started
+a checkout has no Stripe customer, and `portalUrl` throws a
+`NoStripeCustomerError` for that user.
+
+```ts app/pages/account/home/rpc.ts
+import config from "#config";
+import * as billingStripe from "@elements/billing-stripe";
+import * as auth from "@elements/auth";
+
+/** Where the portal button sends the browser, or why it cannot. */
+export interface PortalAnswer {
+  /** The address of Stripe's billing portal for the signed-in customer, or "". */
+  url: string;
+
+  /** A sentence for the page when there is no address, or "". */
+  problem: string;
+}
+
+/** @rpc */
+export async function openBillingPortal(): Promise<PortalAnswer> {
+  const user = auth.requireUser();
+
+  if (!billingStripe.isConfigured()) {
+    return { url: "/checkout/not-connected", problem: "" };
+  }
+
+  try {
+    const returnUrl = `${config.site.url.replace(/\/+$/, "")}/account`;
+
+    return { url: await billingStripe.portalUrl(user.id, returnUrl), problem: "" };
+  } catch (error) {
+    const known = error instanceof billingStripe.NoStripeCustomerError || error instanceof billingStripe.StripeError;
+
+    if (!known) {
+      throw error;
+    }
+
+    return {
+      url: "",
+      problem: "This plan was not bought through Stripe Checkout, so Stripe has no billing portal for it.",
+    };
+  }
+}
+```
+
+`config.site.url` is the app's own config key for its address,
+`env("APP_URL", "http://localhost:4000")` in the `saas` app.
+
 ## configure
+
+"Add to an App" above has the call as an app writes it. The types of the
+call are below.
 
 ```ts
 function configure(opts?: Partial<StripeOptions>, hooks?: StripeHooks): void;
@@ -166,20 +328,8 @@ Stripe replaces `{CHECKOUT_SESSION_ID}` in `successUrl` with the id of the
 session. When `successUrl` does not contain `{CHECKOUT_SESSION_ID}`,
 `checkout` adds `session_id={CHECKOUT_SESSION_ID}` to its query string.
 
-```ts
-/** @rpc */
-export async function choosePlan(priceId: string): Promise<string> {
-  const user = currentUser();
-
-  return await checkout({
-    userId: user.id,
-    email: user.email,
-    priceId,
-    successUrl: `${getAppUrl()}/account/thanks`,
-    cancelUrl: `${getAppUrl()}/pricing`,
-  });
-}
-```
+"Checkout and the Billing Portal" in "Add to an App" has a call of
+`checkout`, of `confirmCheckout` and of `portalUrl` from the `saas` app.
 
 ### confirmCheckout
 
@@ -189,16 +339,6 @@ function confirmCheckout(sessionId: string): Promise<boolean>;
 
 The page at `successUrl` calls `confirmCheckout` with the `session_id` of its
 URL, then calls billing's `currentPlan`.
-
-```ts
-export default async function route(req: Request, res: Response) {
-  const userId = session.userId();
-
-  await confirmCheckout(String(req.query.session_id ?? ""));
-
-  return new html({ plan: await currentPlan(userId) });
-}
-```
 
 `confirmCheckout` writes the subscription to the billing customer who started
 the checkout, the customer that has the user's `userId`. Billing then calls
@@ -225,11 +365,6 @@ is not a session id.
 
 ```ts
 function portalUrl(userId: string, returnUrl: string): Promise<string>;
-
-/** @rpc */
-export async function manageBilling(): Promise<string> {
-  return await portalUrl(session.userId(), `${getAppUrl()}/account`);
-}
 ```
 
 The URL opens the portal once. Call `portalUrl` each time the user asks for
@@ -240,7 +375,7 @@ events.
 ### Products and Prices
 
 A person adds products and prices on billing's `products` page, routed at
-`<billing path>/products`. With the four hooks in "The `index.ts` edits"
+`<billing path>/products`. With the four hooks in "Add to an App"
 passed to `billing.configure`, each save on that page is also a request to
 Stripe:
 
@@ -442,13 +577,8 @@ committed.
 
 `@elements/billing-stripe/templates/stripe-import` exports `StripeImport`, a
 button that calls `importNow()` and then lists what it added. An app puts it
-on a setup or settings page:
-
-```ehtml
-import { StripeImport } from "@elements/billing-stripe/templates/stripe-import";
-
-<StripeImport />
-```
+on a setup or settings page, as "Routes and Menu Entries" in "Add to an App"
+shows.
 
 Its attributes are `label`, `disabled` and `onImported`, a function called
 with the counts.
