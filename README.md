@@ -9,7 +9,7 @@ by calling the functions `@elements/billing` exports, with `stripe` as the
 
 ## Integration
 
-Each block below is copied from the `saas` reference app, where the build
+Each block below is copied from the `saas` scaffold, where the build
 type checks it.
 
 ### Install
@@ -71,7 +71,7 @@ app.route("/billing/stripe/*", billingStripeRouter);
 
 The webhook has no session and checks Stripe's signature. An app whose
 middleware sends every signed-out request to sign in lists the webhook's path
-with its public paths, as `app/shared/routes.ts` of the `saas` app does:
+with its public paths, as `app/shared/routes.ts` of the `saas` scaffold does:
 
 ```ts app/shared/routes.ts
 const PUBLIC = [
@@ -82,20 +82,6 @@ const PUBLIC = [
 ### Menu
 
 The package has no page, so it adds no menu entry.
-
-### Templates
-
-The package has one template, a button that imports the Stripe account's history and then lists what it
-added. The setup page of the `saas` app shows the button:
-
-```ehtml app/pages/setup/template.ehtml
-import { StripeImport } from "@elements/billing-stripe/templates/stripe-import";
-
-<StripeImport disabled={!progress.hasStripeKey || (!hasChart && state.saved === 0)} />
-```
-
-`disabled` is optional, and the expression is the app's own: the app turns
-the button off until it has a Stripe key and a chart of accounts.
 
 ### Hooks
 
@@ -130,6 +116,20 @@ Every record the package writes goes through billing, so billing's `onPaid`,
 each Stripe payment, refund, payout and plan change to the app. The README
 of `@elements/billing` has an example of each.
 
+### Templates
+
+The package has one template, a button that imports the Stripe account's history and then lists what it
+added. The setup page of the `saas` scaffold shows the button:
+
+```ehtml app/pages/setup/template.ehtml
+import { StripeImport } from "@elements/billing-stripe/templates/stripe-import";
+
+<StripeImport disabled={!progress.hasStripeKey || (!hasChart && state.saved === 0)} />
+```
+
+`disabled` is optional, and the expression is the app's own: the app turns
+the button off until it has a Stripe key and a chart of accounts.
+
 ### Checkout
 
 The app writes the pages that sell a plan, and calls three functions of this
@@ -137,7 +137,7 @@ package from them.
 
 `checkout` starts a Stripe Checkout session for a billing price and returns
 the address to send the buyer to. The call below is from
-`app/shared/checkout.ts` of the `saas` app. `user` is the signed-in user,
+`app/shared/checkout.ts` of the `saas` scaffold. `user` is the signed-in user,
 `appUrl` is the app's function that puts the app's address before a path,
 and `TRIAL_DAYS` and `pricingPath` are the app's own.
 
@@ -157,7 +157,7 @@ const url = await billingStripe.checkout({
 billing record the session's subscription and payment. A development machine
 has no address Stripe can post a webhook to, so the page at `successUrl`
 calls `confirmCheckout` with the `session_id` of its address, then reads the
-plan from billing. The function and the page are from the `saas` app.
+plan from billing. The function and the page are from the `saas` scaffold.
 
 ```ts app/shared/checkout.ts
 /** @server */
@@ -178,7 +178,7 @@ const plan = await billing.currentPlan(user.id);
 `portalUrl` returns the address of Stripe's billing portal for a user, where
 the user changes their card, changes or cancels their subscription and reads
 their invoices. The `@rpc` function below is from
-`app/pages/account/home/rpc.ts` of the `saas` app. A user who never started
+`app/pages/account/home/rpc.ts` of the `saas` scaffold. A user who never started
 a checkout has no Stripe customer, and `portalUrl` throws a
 `NoStripeCustomerError` for that user.
 
@@ -224,7 +224,7 @@ export async function openBillingPortal(): Promise<PortalAnswer> {
 ```
 
 `config.site.url` is the app's own config key for its address,
-`env("APP_URL", "http://localhost:4000")` in the `saas` app.
+`env("APP_URL", "http://localhost:4000")` in the `saas` scaffold.
 
 ## Tables
 
@@ -373,7 +373,7 @@ session. When `successUrl` does not contain `{CHECKOUT_SESSION_ID}`,
 `checkout` adds `session_id={CHECKOUT_SESSION_ID}` to its query string.
 
 "Checkout" in "Integration" has a call of
-`checkout`, of `confirmCheckout` and of `portalUrl` from the `saas` app.
+`checkout`, of `confirmCheckout` and of `portalUrl` from the `saas` scaffold.
 
 ### confirmCheckout
 
