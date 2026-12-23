@@ -32,6 +32,12 @@ billing.configure(config.billing, {
     }
   },
 
+  // Billing's products page writes each product and price to Stripe.
+  onProductSaved: billingStripe.pushProduct,
+  onPriceSaved: billingStripe.pushPrice,
+  productUrl: billingStripe.productUrl,
+  priceUrl: billingStripe.priceUrl,
+
   // Only for an app that calls billing.startCheckout().
   checkout: billingStripe.checkoutRequest,
 });
@@ -93,6 +99,8 @@ Every function has the `@server` build tag and returns a promise, except
 | `checkoutRequest(request)` | Creates a Checkout Session for the price and the customer of a billing `CheckoutRequest` and returns its URL. An app that calls billing's `startCheckout` passes it to billing as the `checkout` hook. |
 | `isConfigured()` | Whether a `secretKey` was passed to `configure`. Returns a value, not a promise. |
 | `isTestMode()` | Whether the `secretKey` starts with `sk_test_` or `rk_test_`. Returns a value, not a promise. |
+| `pushProduct(product)`, `pushPrice(price)` | Billing's `onProductSaved` and `onPriceSaved` hooks. Each calls `productInStripe` or `priceInStripe` when a `secretKey` is set, and does nothing when none is set. |
+| `productUrl(product)`, `priceUrl(price)` | Billing's `productUrl` and `priceUrl` hooks: the address of the row's page in the Stripe dashboard, or null for a row with no Stripe id. For a test key the address starts with `https://dashboard.stripe.com/test`. These two return a value, not a promise. |
 | `productInStripe(product)`, `priceInStripe(price)` | Creates a billing product or price in Stripe and saves the Stripe id on the billing row. For a row that has a Stripe id, updates the Stripe product's name, description, features and `active`, or the Stripe price's `active`. Returns the billing row. |
 | `importHistory(options?)` | Reads the account's history from Stripe and records it in billing. Returns the number of records it added, by kind. |
 | `handleEvent(event)` | Writes the records of one Stripe event whose signature was verified to billing. Returns false, and writes no row, for an event id it has seen before. |
@@ -198,6 +206,35 @@ The URL opens the portal once. Call `portalUrl` each time the user asks for
 the portal. A change the user makes in the portal reaches billing through the
 webhook's `customer.subscription.updated` and `customer.subscription.deleted`
 events.
+
+### Products and Prices
+
+A person adds products and prices on billing's `products` page, routed at
+`<billing path>/products`. With the four hooks in "The `index.ts` edits"
+passed to `billing.configure`, each save on that page is also a request to
+Stripe:
+
+| On the products page | Request to Stripe |
+|---|---|
+| Add a product | `POST /v1/products` with the name, description, features (`marketing_features`) and `active`. The Stripe product id is saved on the billing product. |
+| Change a product | `POST /v1/products/<id>` with the same fields. An empty description or feature list clears the Stripe product's. |
+| Add a price | `POST /v1/prices` with the amount in cents, the currency and the interval. The Stripe price id is saved on the billing price. A product with no Stripe id is created first. |
+| Archive or restore a price | `POST /v1/prices/<id>` with `active`. Stripe never changes the amount of a price, so the page has no way to change one. |
+
+The request is sent inside the `db.tx()` that writes the billing row. When
+Stripe refuses the request, the billing row is not written.
+
+Each product and price that has a Stripe id shows an "Open in Stripe" link on
+the page. The link opens the product or the price in the Stripe dashboard, in
+test mode when `secretKey` is a test key.
+
+With no `secretKey`, `pushProduct` and `pushPrice` do nothing, and the page
+saves the rows in billing only. After a key is set, `checkout` creates a price
+and its product in Stripe the first time the price is sold. A product or price
+whose `vendor` is not `stripe` and not null is refused with an error.
+
+A product or price made in the Stripe dashboard reaches billing through
+`importHistory`.
 
 ### importHistory
 

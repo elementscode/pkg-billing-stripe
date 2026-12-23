@@ -8,6 +8,7 @@ import {
   ProductKind,
   Subscription,
   SubscriptionStatus,
+  addPrice,
   configure as configureBilling,
   currentPlan,
   customerFor,
@@ -23,6 +24,8 @@ import {
   listProducts,
   listRefunds,
   listSubscriptions,
+  saveProduct,
+  setPriceActive,
   startCheckout,
   upsertCustomer,
   upsertPrice,
@@ -30,6 +33,7 @@ import {
 } from "@elements/billing";
 import { priceUrl, productUrl, pushPrice, pushProduct } from "./catalog";
 import { checkout, checkoutRequest, confirmCheckout } from "./checkout";
+import { StripeError } from "./client";
 import { StripeNotConfiguredError, configure, isConfigured, isTestMode } from "./configure";
 import { NoStripeCustomerError, portalUrl } from "./portal";
 import { importHistory } from "./import";
@@ -1052,6 +1056,50 @@ test("billing-stripe", () => {
       equal(stripe.calls[1].body.includes("active=false"), true);
       equal(stripe.calls[1].body.includes("description=&"), true);
       equal(stripe.calls[1].body.endsWith("marketing_features="), true);
+    });
+
+    test("billing's products page functions write through to Stripe with the four hooks passed", async () => {
+      const stripe = fakeStripe(catalogAnswers());
+
+      configure({ secretKey: "sk_test_recorded" }, { fetch: stripe.fetch });
+
+      configureBilling({}, {
+        authorize: () => {},
+        onProductSaved: pushProduct,
+        onPriceSaved: pushPrice,
+        productUrl,
+        priceUrl,
+      });
+
+      const product = await saveProduct({ name: "Team plan", description: "", features: ["Five seats"], active: true });
+
+      equal(product.vendorId, "prod_NEW");
+      equal(product.url, "https://dashboard.stripe.com/test/products/prod_NEW");
+
+      const withPrice = await addPrice({ productId: product.id, amount: "50", interval: PriceInterval.Month });
+
+      equal(withPrice.prices[0].vendorId, "price_NEW");
+      equal(withPrice.prices[0].url, "https://dashboard.stripe.com/test/prices/price_NEW");
+
+      await setPriceActive(withPrice.prices[0].id, false);
+
+      equal(stripe.calls.map((call) => call.path), ["/v1/products", "/v1/prices", "/v1/prices/price_NEW"]);
+      equal(stripe.calls[1].body.includes("unit_amount=5000"), true);
+      equal(stripe.calls[2].body, "active=false");
+    });
+
+    test("when Stripe refuses a product, the error reaches the page's function", async () => {
+      const stripe = fakeStripe({
+        "POST /v1/products": { status: 400, body: { error: { message: "Invalid name" } } },
+      });
+
+      configure({ secretKey: "sk_test_recorded" }, { fetch: stripe.fetch });
+      configureBilling({}, { authorize: () => {}, onProductSaved: pushProduct });
+
+      const error = await errorOf(() => saveProduct({ name: "Team plan", description: "", features: [], active: true }));
+
+      equal(error instanceof StripeError, true);
+      equal((error as Error).message, "Stripe answered 400: Invalid name");
     });
 
     test("a new product with no description and no features sends neither", async () => {
