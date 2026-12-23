@@ -57,4 +57,36 @@ test("importNow", () => {
 
     equal(counts.payments, 0);
   });
+
+  test("it refuses, and Stripe is never called, when billing's authorize function refuses after a wait", async () => {
+    let requests = 0;
+
+    // A hook that reads the user's roles from the database answers late.
+    configureBilling({}, {
+      authorize: async () => {
+        await Promise.resolve();
+
+        throw new Error("refused after a wait");
+      },
+    });
+
+    configure({ secretKey: "sk_test_x" }, {
+      fetch: (url, request) => {
+        requests += 1;
+
+        return emptyStripe(url, request);
+      },
+    });
+
+    let message = "";
+
+    try {
+      await importNow();
+    } catch (error) {
+      message = (error as Error).message;
+    }
+
+    equal(message, "refused after a wait");
+    equal(requests, 0);
+  });
 });
