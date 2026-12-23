@@ -9,9 +9,6 @@ export interface StripeOptions {
 
   /** The signing secret of the webhook endpoint, "whsec_...". */
   webhookSecret?: string;
-
-  /** The app's own URL, where a buyer returns after a checkout. */
-  appUrl?: string;
 }
 
 /**
@@ -40,7 +37,6 @@ export class StripeNotConfiguredError extends Error {
 const DEFAULTS: Required<StripeOptions> = {
   secretKey: "",
   webhookSecret: "",
-  appUrl: "",
 };
 
 let options: Required<StripeOptions> = DEFAULTS;

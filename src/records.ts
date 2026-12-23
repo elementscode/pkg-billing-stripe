@@ -4,9 +4,11 @@ import {
   PayoutStatus,
   Price,
   Subscription,
+  changePayoutStatus,
   findCustomer,
   findCustomerByVendorId,
   findPaymentByVendorId,
+  findPayoutByVendorId,
   findPrice,
   findPriceByVendorId,
   findProductByVendorId,
@@ -288,7 +290,7 @@ export async function saveCharge(charge: StripeCharge): Promise<boolean> {
     feeCents: balance.fee,
     taxCents: balance.currency === charge.currency ? invoice?.tax ?? 0 : 0,
     currency: currencyOf(balance.currency),
-    description: charge.description ?? (invoice?.number ? `Invoice ${invoice.number}` : ""),
+    description: charge.description ?? (invoice?.number ? `Invoice ${invoice.number}` : null),
   });
 
   return result.isNew;
@@ -499,13 +501,29 @@ export async function saveRefundsOfCharge(chargeId: string): Promise<number> {
 }
 
 /**
- * Records a payout that reached the bank, once. A payout in any other
+ * Records a payout that reached the bank, once, and returns whether this
+ * call added it. A payout billing has not recorded that is in any other
  * status is left for the event that says it was paid.
+ *
+ * A payout billing has recorded gets the status Stripe has for it now,
+ * through billing's `changePayoutStatus`. Stripe can mark a payout paid and
+ * mark it failed some days later, when the bank sends the money back.
+ * Billing then calls the app's `onPayoutChanged` hook, where the app
+ * reverses what it posted for the payout.
  *
  * @server
  */
 export async function savePayout(payout: StripePayout): Promise<boolean> {
   const status = payoutStatusOf(payout.status);
+  const recorded = findPayoutByVendorId(VENDOR, payout.id);
+
+  if (recorded) {
+    if (recorded.status !== status) {
+      await changePayoutStatus(recorded.id, status);
+    }
+
+    return false;
+  }
 
   if (status !== PayoutStatus.Paid) {
     return false;

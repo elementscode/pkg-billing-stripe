@@ -40,9 +40,6 @@ billing.configure(config.billing, {
   onPriceSaved: billingStripe.pushPrice,
   productUrl: billingStripe.productUrl,
   priceUrl: billingStripe.priceUrl,
-
-  // Only for an app that calls billing.startCheckout().
-  checkout: billingStripe.checkoutRequest,
 });
 
 app.route("/billing/stripe/*", billingStripeRouter);
@@ -73,7 +70,6 @@ function configure(opts?: Partial<StripeOptions>, hooks?: StripeHooks): void;
 interface StripeOptions {
   secretKey: string;      // a Stripe secret key or restricted key
   webhookSecret?: string; // the signing secret of the webhook endpoint, "whsec_..."
-  appUrl?: string;        // where a buyer returns after a checkout, getAppUrl() by default
 }
 
 interface StripeHooks {
@@ -82,7 +78,7 @@ interface StripeHooks {
 ```
 
 - With no `secretKey`, `isConfigured()` returns false, and `checkout`,
-  `checkoutRequest`, `confirmCheckout`, `portalUrl`, `importHistory` and
+  `confirmCheckout`, `portalUrl`, `importHistory` and
   `importNow` throw a `StripeNotConfiguredError`. The class is exported, so an
   app catches it and shows its own setup message.
 - The package sends `secretKey` to Stripe in the `Authorization` header of
@@ -103,7 +99,6 @@ Every function has the `@server` build tag and returns a promise, except
 | `checkout(input)` | Starts a checkout of a billing price for a signed-in user and returns the Stripe Checkout URL. "checkout" below has the input. |
 | `confirmCheckout(sessionId)` | Reads a Checkout Session from Stripe and, when the buyer finished it, records its subscription, and its payment when Stripe has made the charge's balance transaction. Returns whether the buyer finished it. |
 | `portalUrl(userId, returnUrl)` | Creates a session of Stripe's billing portal for the user's Stripe customer and returns its URL. In the portal the user changes their card, cancels or changes their subscription and reads their invoices. Throws a `NoStripeCustomerError` for a user who has never started a checkout. |
-| `checkoutRequest(request)` | Creates a Checkout Session for the price and the customer of a billing `CheckoutRequest` and returns its URL. An app that calls billing's `startCheckout` passes it to billing as the `checkout` hook. |
 | `isConfigured()` | Whether a `secretKey` was passed to `configure`. Returns a value, not a promise. |
 | `isTestMode()` | Whether the `secretKey` starts with `sk_test_` or `rk_test_`. Returns a value, not a promise. |
 | `pushProduct(product)`, `pushPrice(price)` | Billing's `onProductSaved` and `onPriceSaved` hooks. Each calls `productInStripe` or `priceInStripe` when a `secretKey` is set, and does nothing when none is set. |
@@ -146,6 +141,19 @@ the Stripe customer has the `Idempotency-Key` header
 answers a second request that has the same key and the same values with the
 customer the first request made, so two checkouts one user starts at the same
 moment create one Stripe customer.
+
+The request that creates the Checkout Session has an `Idempotency-Key` header
+too: `billing-checkout-` and a SHA-256 hash of the request's values and of the
+count of subscriptions, payments and refunds billing has for the customer. A
+second press of the checkout button, and a request sent again after a
+failure, have the same key, so Stripe answers both with one session. When the
+buyer finishes a session, billing records its subscription or its payment,
+the count changes, and the next checkout of the same price creates a new
+session.
+
+`portalUrl` sends no `Idempotency-Key`. The URL of a portal session is for
+one visit, and Stripe would answer a key it has seen with the session the
+first request made.
 
 A price with an `interval` starts a subscription, and a price without one is
 paid once. A billing price that has no Stripe id is created in Stripe by its
@@ -288,7 +296,8 @@ reads each charge with its balance transaction, so each payment has
 `netCents` as `grossCents - feeCents`, which equals the `net` of Stripe's
 balance transaction. Only a
 charge that succeeded becomes a payment, and only a payout whose status is
-`paid` becomes a payout.
+`paid` becomes a payout. A payout billing has recorded gets the status Stripe
+has for it now.
 
 A charge that succeeded and has no balance transaction yet, and a refund
 whose status is `pending` or `requires_action`, are not recorded and are
@@ -392,6 +401,7 @@ with these events:
 | `refund.updated`, `charge.refund.updated` | The refund the event names, when its status is `succeeded`. Stripe sends one of them when a pending refund succeeds or fails. |
 | `customer.subscription.created`, `customer.subscription.updated`, `customer.subscription.deleted` | The subscription with its status, period end, cancel time, start, trial end, quantity and end. |
 | `payout.paid` | The payout. |
+| `payout.failed`, `payout.canceled` | The new status of a payout billing has recorded, through billing's `changePayoutStatus`. Stripe sends `payout.failed` for a payout the bank sent back, which can be a payout Stripe reported as paid some days before. Billing calls the app's `onPayoutChanged` hook with the payout and the status it had, and the app reverses what it posted for the payout. A payout billing has not recorded is not written. |
 
 The handler reads the object each event names from Stripe again before it
 writes the object. An event delivered twice is handled once: the second

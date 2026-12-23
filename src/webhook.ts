@@ -59,7 +59,11 @@ async function apply(event: StripeEvent): Promise<void> {
       await saveSubscriptionWithId(id);
       break;
 
+    // Stripe sends payout.failed for a payout the bank refused, which can
+    // be one it reported as paid some days before.
     case "payout.paid":
+    case "payout.failed":
+    case "payout.canceled":
       await savePayout(await stripeGet<StripePayout>(`/v1/payouts/${id}`));
       break;
   }

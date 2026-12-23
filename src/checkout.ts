@@ -1,8 +1,16 @@
-import { ValidationError, db, getAppUrl } from "@elements/app";
-import { CheckoutRequest, findPrice, findProduct, upsertCustomer } from "@elements/billing";
+import { ValidationError, db } from "@elements/app";
+import {
+  Customer,
+  findPrice,
+  findProduct,
+  listCustomerActivity,
+  listSubscriptions,
+  upsertCustomer,
+} from "@elements/billing";
+import { createHash } from "#crypto";
 import { priceInStripe } from "./catalog";
-import { StripeError, StripeNotReadyError, stripeGet, stripePost } from "./client";
-import { requireConfigured, stripeOptions } from "./configure";
+import { StripeError, StripeNotReadyError, StripeParams, encodeParams, stripeGet, stripePost } from "./client";
+import { requireConfigured } from "./configure";
 import { CheckoutInput, StripeCheckoutSession, StripeCustomer } from "./models";
 import { VENDOR, saveCheckoutPayment, saveCheckoutSubscription } from "./records";
 
@@ -15,9 +23,7 @@ const SESSION = /^cs_[A-Za-z0-9_]+$/;
 
 /* The Stripe customer of a billing customer, made in Stripe the first time
    that customer checks out. Its metadata names the billing customer. */
-async function stripeCustomerId(request: CheckoutRequest): Promise<string> {
-  const customer = request.customer;
-
+async function stripeCustomerId(customer: Customer): Promise<string> {
   if (customer.vendor === VENDOR && customer.vendorId) {
     return customer.vendorId;
   }
@@ -48,42 +54,22 @@ function withSessionId(url: string): string {
 }
 
 /**
- * Creates a Stripe Checkout Session for a price and a billing customer and
- * returns its URL. It is the function to pass to billing as the `checkout`
- * hook, for an app that calls billing's `startCheckout`. A price with an
- * interval starts a subscription, and any other price is paid once. A price
- * Stripe does not have yet is made there first, with its product, and the
- * Stripe ids are saved on the billing rows.
+ * The idempotency key of a request that makes a checkout session: a hash of
+ * the request's values and of how many subscriptions, payments and refunds
+ * billing has for the customer. The same checkout started twice, by a
+ * second press of the button or by a request sent again after a failure,
+ * has the same key, so Stripe answers both with one session. When the buyer
+ * finishes a session, billing records its subscription or its payment, the
+ * count changes, and the next checkout of the same price gets a new
+ * session.
  *
  * @server
  */
-export async function checkoutRequest(request: CheckoutRequest): Promise<string> {
-  requireConfigured();
+function sessionKey(params: StripeParams, customerId: string): string {
+  const recorded = listSubscriptions(customerId).length + listCustomerActivity(customerId).length;
+  const digest = createHash("sha256").update(`${encodeParams(params)}#${recorded}`).digest("hex");
 
-  const appUrl = stripeOptions().appUrl || getAppUrl();
-  const metadata = { billingCustomerId: request.customer.id, billingPriceId: request.price.id };
-  const recurring = request.price.interval !== null;
-  // A price Stripe has is named by its id there. Any other is made first.
-  const known = request.price.vendor === VENDOR && request.price.vendorId !== null;
-  const price = known ? request.price : await priceInStripe(request.price);
-
-  const session = await stripePost<StripeCheckoutSession>("/v1/checkout/sessions", {
-    mode: recurring ? "subscription" : "payment",
-    customer: await stripeCustomerId(request),
-    client_reference_id: request.customer.id,
-    line_items: [{ price: price.vendorId as string, quantity: request.quantity ?? 1 }],
-    success_url: withSessionId(request.successUrl ?? `${appUrl}/`),
-    cancel_url: request.cancelUrl ?? `${appUrl}/`,
-    metadata,
-    subscription_data: recurring ? { metadata, trial_period_days: request.trialDays || undefined } : undefined,
-    payment_intent_data: recurring ? undefined : { metadata },
-  });
-
-  if (!session.url) {
-    throw new Error("@elements/billing-stripe: Stripe made a checkout session with no URL.");
-  }
-
-  return session.url;
+  return `billing-checkout-${digest}`;
 }
 
 /**
@@ -91,7 +77,10 @@ export async function checkoutRequest(request: CheckoutRequest): Promise<string>
  * Stripe Checkout URL to send them to. The user becomes a billing customer
  * with their userId, and that customer is made in Stripe once and used
  * again after that. The subscription Stripe makes is written to that
- * customer, so `currentPlan(userId)` answers with it.
+ * customer, so `currentPlan(userId)` answers with it. A price with an
+ * interval starts a subscription, and any other price is paid once. A price
+ * Stripe does not have yet is made there first, with its product, and the
+ * Stripe ids are saved on the billing rows.
  *
  * A price or product that was archived is refused. With no Stripe key set
  * it throws a StripeNotConfiguredError and writes nothing.
@@ -101,10 +90,10 @@ export async function checkoutRequest(request: CheckoutRequest): Promise<string>
 export async function checkout(input: CheckoutInput): Promise<string> {
   requireConfigured();
 
-  const price = findPrice(input.priceId);
-  const product = findProduct(price.productId);
+  const chosen = findPrice(input.priceId);
+  const product = findProduct(chosen.productId);
 
-  if (!price.active || !product.active) {
+  if (!chosen.active || !product.active) {
     throw new ValidationError("That price is no longer sold.");
   }
 
@@ -114,15 +103,35 @@ export async function checkout(input: CheckoutInput): Promise<string> {
     name: input.name,
   });
 
-  return await checkoutRequest({
-    price,
-    product,
-    customer,
-    quantity: input.quantity,
-    trialDays: input.trialDays,
-    successUrl: input.successUrl,
-    cancelUrl: input.cancelUrl,
-  });
+  const metadata = { billingCustomerId: customer.id, billingPriceId: chosen.id };
+  const recurring = chosen.interval !== null;
+  // A price Stripe has is named by its id there. Any other is made first.
+  const known = chosen.vendor === VENDOR && chosen.vendorId !== null;
+  const price = known ? chosen : await priceInStripe(chosen);
+
+  const params: StripeParams = {
+    mode: recurring ? "subscription" : "payment",
+    customer: await stripeCustomerId(customer),
+    client_reference_id: customer.id,
+    line_items: [{ price: price.vendorId as string, quantity: input.quantity ?? 1 }],
+    success_url: withSessionId(input.successUrl),
+    cancel_url: input.cancelUrl,
+    metadata,
+    subscription_data: recurring ? { metadata, trial_period_days: input.trialDays || undefined } : undefined,
+    payment_intent_data: recurring ? undefined : { metadata },
+  };
+
+  const session = await stripePost<StripeCheckoutSession>(
+    "/v1/checkout/sessions",
+    params,
+    sessionKey(params, customer.id),
+  );
+
+  if (!session.url) {
+    throw new Error("@elements/billing-stripe: Stripe made a checkout session with no URL.");
+  }
+
+  return session.url;
 }
 
 /**

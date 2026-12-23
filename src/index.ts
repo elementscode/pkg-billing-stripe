@@ -8,7 +8,7 @@ export {
 } from "./configure";
 export * from "./models";
 export { priceInStripe, priceUrl, productInStripe, productUrl, pushPrice, pushProduct } from "./catalog";
-export { checkout, checkoutRequest, confirmCheckout } from "./checkout";
+export { checkout, confirmCheckout } from "./checkout";
 export { StripeError, StripeNotReadyError } from "./client";
 export { NoStripeCustomerError, portalUrl } from "./portal";
 export { importHistory } from "./import";

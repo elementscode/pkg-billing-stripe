@@ -25,14 +25,14 @@ import {
   listRefunds,
   listSubscriptions,
   saveProduct,
+  recordPayment,
   setPriceActive,
-  startCheckout,
   upsertCustomer,
   upsertPrice,
   upsertProduct,
 } from "@elements/billing";
 import { priceUrl, productUrl, pushPrice, pushProduct } from "./catalog";
-import { checkout, checkoutRequest, confirmCheckout } from "./checkout";
+import { checkout, confirmCheckout } from "./checkout";
 import { StripeError, StripeNotReadyError } from "./client";
 import { StripeNotConfiguredError, configure, isConfigured, isTestMode } from "./configure";
 import { NoStripeCustomerError, portalUrl } from "./portal";
@@ -269,7 +269,7 @@ function setUp(answers: Parameters<typeof fakeStripe>[0]) {
   const changed: Subscription[] = [];
 
   configure(
-    { secretKey: "sk_test_recorded", webhookSecret: "whsec_recorded", appUrl: "https://app.example.com" },
+    { secretKey: "sk_test_recorded", webhookSecret: "whsec_recorded" },
     { fetch: stripe.fetch },
   );
 
@@ -563,6 +563,24 @@ test("billing-stripe", () => {
       equal(listPayouts()[0].arrivalOn, "2023-11-16");
       equal(listPayouts()[0].status, PayoutStatus.Paid);
       equal(listPayouts()[0].currency, "USD");
+    });
+
+    test("payout.failed for a payout recorded as paid changes its status and calls onPayoutChanged once", async () => {
+      const { stripe } = setUp({ "GET /v1/payouts/po_P1": [{ body: PAYOUT }, { body: { ...PAYOUT, status: "failed" } }] });
+      const changes: string[] = [];
+
+      configureBilling({}, {
+        onPayoutChanged: (change) => { changes.push(`${change.previousStatus} to ${change.payout.status}`); },
+      });
+
+      await handleEvent(event("evt_1", "payout.paid", "po_P1"));
+      await handleEvent(event("evt_2", "payout.failed", "po_P1"));
+      await handleEvent(event("evt_3", "payout.failed", "po_P1"));
+
+      equal(stripe.calls.length, 3);
+      equal(listPayouts().length, 1);
+      equal(listPayouts()[0].status, PayoutStatus.Failed);
+      equal(changes, ["paid to failed"]);
     });
 
     test("a payout Stripe has not paid yet is not recorded", async () => {
@@ -996,23 +1014,47 @@ test("billing-stripe", () => {
       equal(customerFor(ADA), null);
     });
 
-    test("checkoutRequest is billing's checkout hook", async () => {
-      const stripe = fakeStripe(checkoutAnswers());
+    test("the same checkout started twice has one key, and a checkout after a recorded payment has another", async () => {
+      const { stripe } = setUp(checkoutAnswers());
 
-      configure({ secretKey: "sk_test_recorded" }, { fetch: stripe.fetch });
-      configureBilling({}, { checkout: checkoutRequest });
+      const product = upsertProduct({ name: "Setup", vendor: "stripe", vendorId: "prod_X" });
+      const price = upsertPrice({ productId: product.id, amountCents: 2000, vendor: "stripe", vendorId: "price_X" });
+      const ada = upsertCustomer({ email: "ada@example.com", userId: ADA, vendor: "stripe", vendorId: "cus_A1" });
 
-      const product = upsertProduct({ name: "Team plan" });
-      const price = upsertPrice({ productId: product.id, amountCents: 5000, interval: PriceInterval.Month });
+      const input = {
+        userId: ADA,
+        email: "ada@example.com",
+        priceId: price.id,
+        successUrl: "https://app.example.com/thanks",
+        cancelUrl: "https://app.example.com/pricing",
+      };
 
-      const url = await startCheckout(
-        price.id,
-        { userId: ADA, email: "ada@example.com" },
-        { successUrl: "https://app.example.com/thanks", cancelUrl: "https://app.example.com/pricing" },
-      );
+      await checkout(input);
+      await checkout(input);
+      await checkout({ ...input, quantity: 2 });
 
-      equal(url, "https://checkout.stripe.com/c/pay/cs_9");
-      equal(customerFor(ADA)?.vendorId, "cus_NEW");
+      await recordPayment({ vendor: "stripe", vendorId: "ch_SETUP", customerId: ada.id, grossCents: 2000 });
+      await checkout(input);
+
+      const keys = stripe.calls.map((call) => call.idempotencyKey ?? "");
+
+      equal(keys.length, 4);
+      equal(keys[0].startsWith("billing-checkout-"), true);
+      equal(keys[1], keys[0]);
+      equal(keys[2] === keys[0], false);
+      equal(keys[3] === keys[0], false);
+      equal(keys[3] === keys[2], false);
+    });
+
+    test("a portal session is made with no idempotency key, so each visit has its own URL", async () => {
+      const { stripe } = setUp({
+        "POST /v1/billing_portal/sessions": { body: { id: "bps_1", url: "https://billing.stripe.com/p/session/bps_1" } },
+      });
+
+      upsertCustomer({ email: "ada@example.com", userId: ADA, vendor: "stripe", vendorId: "cus_A1" });
+
+      equal(await portalUrl(ADA, "https://app.example.com/account"), "https://billing.stripe.com/p/session/bps_1");
+      equal(stripe.calls[0].idempotencyKey, undefined);
     });
 
     test("with no Stripe key, every function that talks to Stripe throws a StripeNotConfiguredError and writes nothing", async () => {

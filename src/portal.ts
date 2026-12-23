@@ -37,6 +37,9 @@ export async function portalUrl(userId: string, returnUrl: string): Promise<stri
     throw new NoStripeCustomerError();
   }
 
+  // This request has no idempotency key. Stripe answers a key it has seen
+  // with the session the first request made, and that session's URL is for
+  // one visit, so a key would give the user a URL they have already used.
   const session = await stripePost<StripePortalSession>("/v1/billing_portal/sessions", {
     customer: customer.vendorId,
     return_url: returnUrl,
