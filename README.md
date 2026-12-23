@@ -7,7 +7,7 @@ the Stripe REST API with `fetch` and has no tables: it writes billing's tables
 by calling the functions `@elements/billing` exports, with `stripe` as the
 `vendor` of every row.
 
-## Add to an App
+## Integration
 
 Each block below is copied from the `saas` reference app, where the build
 type checks it.
@@ -20,7 +20,7 @@ elements install @elements/billing-stripe
 
 `@elements/billing` is a peer dependency, so `elements install` installs
 billing too when the app does not have it. Add billing to the app first,
-from the "Add to an App" section of its README.
+from the "Integration" section of its README.
 
 ### Config Keys
 
@@ -43,10 +43,10 @@ Production needs both values, set in the deploy machine's environment.
 `STRIPE_SECRET_KEY` is the secret key or a restricted key from the API keys
 page of the Stripe dashboard. `STRIPE_WEBHOOK_SECRET` is the signing secret,
 which starts with `whsec_`, that the Stripe dashboard shows for the webhook
-endpoint added at `<app url>/billing/stripe/webhook`. "Routes" below lists
+endpoint added at `<app url>/billing/stripe/webhook`. "Webhooks" below lists
 the events to choose for the endpoint.
 
-### The `configure` Call
+### Setup
 
 The call goes in the app's `setup/packages.ts`, which the web server, the job
 worker and the tests all run.
@@ -58,7 +58,7 @@ import * as billingStripe from "@elements/billing-stripe";
 billingStripe.configure(config.billingStripe);
 ```
 
-### Routes and Menu Entries
+### Routes
 
 The package has one router, with one route: `POST /webhook`, which Stripe
 posts events to. The app mounts the router in `index.ts`.
@@ -79,8 +79,13 @@ const PUBLIC = [
 ];
 ```
 
-The package has no page, so it adds no menu entry. It has one template, a
-button that imports the Stripe account's history and then lists what it
+### Menu
+
+The package has no page, so it adds no menu entry.
+
+### Templates
+
+The package has one template, a button that imports the Stripe account's history and then lists what it
 added. The setup page of the `saas` app shows the button:
 
 ```ehtml app/pages/setup/template.ehtml
@@ -125,7 +130,7 @@ Every record the package writes goes through billing, so billing's `onPaid`,
 each Stripe payment, refund, payout and plan change to the app. The README
 of `@elements/billing` has an example of each.
 
-### Checkout and the Billing Portal
+### Checkout
 
 The app writes the pages that sell a plan, and calls three functions of this
 package from them.
@@ -221,10 +226,49 @@ export async function openBillingPortal(): Promise<PortalAnswer> {
 `config.site.url` is the app's own config key for its address,
 `env("APP_URL", "http://localhost:4000")` in the `saas` app.
 
-## configure
+## Tables
 
-"Add to an App" above has the call as an app writes it. The types of the
-call are below.
+The package has no table. Every row it writes is a row of
+`@elements/billing`, with `stripe` as the row's `vendor`.
+
+## Enums
+
+Billing has its own enums and stores no Stripe word. `src/words.ts` has one
+function for each kind of object. Each function throws an error that names
+the word when Stripe sends a word that is not in its table, and the row is
+not written.
+
+| Function | Stripe's word | Billing's member |
+|---|---|---|
+| `subscriptionStatusOf` | `incomplete` | `SubscriptionStatus.Incomplete` |
+| | `incomplete_expired` | `SubscriptionStatus.Canceled` |
+| | `trialing` | `SubscriptionStatus.Trialing` |
+| | `active` | `SubscriptionStatus.Active` |
+| | `past_due` | `SubscriptionStatus.PastDue` |
+| | `unpaid` | `SubscriptionStatus.Unpaid` |
+| | `paused` | `SubscriptionStatus.Paused` |
+| | `canceled` | `SubscriptionStatus.Canceled` |
+| `payoutStatusOf` | `pending` | `PayoutStatus.Pending` |
+| | `in_transit` | `PayoutStatus.InTransit` |
+| | `paid` | `PayoutStatus.Paid` |
+| | `canceled` | `PayoutStatus.Canceled` |
+| | `failed` | `PayoutStatus.Failed` |
+| `priceIntervalOf` | `month` | `PriceInterval.Month` |
+| | `year` | `PriceInterval.Year` |
+| | `day`, `week` | null: billing has no such interval, so the price adds nothing to recurring revenue |
+| `refundProgressOf` | `succeeded`, or no status | `RefundProgress.Succeeded`: the refund is recorded |
+| | `pending`, `requires_action` | `RefundProgress.Waiting`: a `StripeNotReadyError` |
+| | `failed`, `canceled` | `RefundProgress.Failed`: no money was returned, so nothing is recorded |
+
+`incomplete_expired` is a subscription whose first payment did not go through
+before Stripe closed the subscription, so billing has it as canceled.
+`currencyOf` writes Stripe's `usd` as `USD`, the form billing stores, and
+`checkout` sends a billing price's currency to Stripe in lower case.
+
+## Configuration
+
+"Integration" above has the `configure` call as an app writes it. The types
+of the call are below.
 
 ```ts
 function configure(opts?: Partial<StripeOptions>, hooks?: StripeHooks): void;
@@ -251,7 +295,7 @@ interface StripeHooks {
 - Every request names Stripe API version `2024-06-20`, so the responses have
   the same fields whatever the account's default version is.
 
-## Functions
+## Exports
 
 Every function has the `@server` build tag and returns a promise, except
 `signPayload` and `verifySignature`.
@@ -273,7 +317,7 @@ Every function has the `@server` build tag and returns a promise, except
 | `verifySignature(payload, header, secret, now?)` | Whether a `Stripe-Signature` header signs the payload with the secret, within five minutes of `now`. |
 | `signPayload(payload, secret, at?)` | The `Stripe-Signature` header Stripe would send for a payload. For tests. |
 | `ImportStripeHistoryJob` | A job whose `run()` calls `importHistory()`. |
-| `subscriptionStatusOf(word)`, `payoutStatusOf(word)`, `priceIntervalOf(word)`, `currencyOf(word)` | Billing's enum member for Stripe's word. "Stripe's Words" below has each mapping. These four return a value, not a promise. |
+| `subscriptionStatusOf(word)`, `payoutStatusOf(word)`, `priceIntervalOf(word)`, `currencyOf(word)` | Billing's enum member for Stripe's word. "Enums" above has each mapping. These four return a value, not a promise. |
 | `refundProgressOf(word)` | The `RefundProgress` member for the status of a Stripe refund. Returns a value, not a promise. |
 | `importNow()` | The `@rpc` form of `importHistory()`, for a button on a page. It calls billing's `authorize` first with `BillingAction.Import`, so the `authorize` hook the app passed to billing decides who may import: it imports only when the hook returns `true`. With no hook it throws a `ForbiddenError`. |
 
@@ -328,7 +372,7 @@ Stripe replaces `{CHECKOUT_SESSION_ID}` in `successUrl` with the id of the
 session. When `successUrl` does not contain `{CHECKOUT_SESSION_ID}`,
 `checkout` adds `session_id={CHECKOUT_SESSION_ID}` to its query string.
 
-"Checkout and the Billing Portal" in "Add to an App" has a call of
+"Checkout" in "Integration" has a call of
 `checkout`, of `confirmCheckout` and of `portalUrl` from the `saas` app.
 
 ### confirmCheckout
@@ -372,10 +416,10 @@ the portal. A change the user makes in the portal reaches billing through the
 webhook's `customer.subscription.updated` and `customer.subscription.deleted`
 events.
 
-### Products and Prices
+### Catalog
 
 A person adds products and prices on billing's `products` page, routed at
-`<billing path>/products`. With the four hooks in "Add to an App"
+`<billing path>/products`. With the four hooks in "Integration"
 passed to `billing.configure`, each save on that page is also a request to
 Stripe:
 
@@ -464,40 +508,6 @@ fields of Stripe's subscription go to billing's:
 A subscription billing already has is written again on each import with what
 Stripe has now.
 
-## Stripe's Words
-
-Billing has its own enums and stores no Stripe word. `src/words.ts` has one
-function for each kind of object. Each function throws an error that names
-the word when Stripe sends a word that is not in its table, and the row is
-not written.
-
-| Function | Stripe's word | Billing's member |
-|---|---|---|
-| `subscriptionStatusOf` | `incomplete` | `SubscriptionStatus.Incomplete` |
-| | `incomplete_expired` | `SubscriptionStatus.Canceled` |
-| | `trialing` | `SubscriptionStatus.Trialing` |
-| | `active` | `SubscriptionStatus.Active` |
-| | `past_due` | `SubscriptionStatus.PastDue` |
-| | `unpaid` | `SubscriptionStatus.Unpaid` |
-| | `paused` | `SubscriptionStatus.Paused` |
-| | `canceled` | `SubscriptionStatus.Canceled` |
-| `payoutStatusOf` | `pending` | `PayoutStatus.Pending` |
-| | `in_transit` | `PayoutStatus.InTransit` |
-| | `paid` | `PayoutStatus.Paid` |
-| | `canceled` | `PayoutStatus.Canceled` |
-| | `failed` | `PayoutStatus.Failed` |
-| `priceIntervalOf` | `month` | `PriceInterval.Month` |
-| | `year` | `PriceInterval.Year` |
-| | `day`, `week` | null: billing has no such interval, so the price adds nothing to recurring revenue |
-| `refundProgressOf` | `succeeded`, or no status | `RefundProgress.Succeeded`: the refund is recorded |
-| | `pending`, `requires_action` | `RefundProgress.Waiting`: a `StripeNotReadyError` |
-| | `failed`, `canceled` | `RefundProgress.Failed`: no money was returned, so nothing is recorded |
-
-`incomplete_expired` is a subscription whose first payment did not go through
-before Stripe closed the subscription, so billing has it as canceled.
-`currencyOf` writes Stripe's `usd` as `USD`, the form billing stores, and
-`checkout` sends a billing price's currency to Stripe in lower case.
-
 `importHistory` can run again at any time. A record that billing already has
 is not recorded again and calls no hook. It sends only `GET` requests, so a
 restricted key with read access to customers, products, prices, subscriptions,
@@ -513,7 +523,16 @@ import { ImportStripeHistoryJob } from "@elements/billing-stripe";
 app.cron("every day at 3am", "stripe import", () => new ImportStripeHistoryJob().schedule());
 ```
 
-## Routes
+## Templates
+
+`@elements/billing-stripe/templates/stripe-import` exports `StripeImport`, a
+button that calls `importNow()` and then lists what it added. An app puts it
+on a setup or settings page, as "Templates" in "Integration" shows.
+
+Its attributes are `label`, `disabled` and `onImported`, a function called
+with the counts.
+
+## Webhooks
 
 | Route | What it does |
 |---|---|
@@ -573,12 +592,3 @@ a pending refund, is not marked as handled, and that the same event delivered
 again records the payment or the refund. Each test deletes the rows it
 committed.
 
-## The `StripeImport` template
-
-`@elements/billing-stripe/templates/stripe-import` exports `StripeImport`, a
-button that calls `importNow()` and then lists what it added. An app puts it
-on a setup or settings page, as "Routes and Menu Entries" in "Add to an App"
-shows.
-
-Its attributes are `label`, `disabled` and `onImported`, a function called
-with the counts.
