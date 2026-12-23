@@ -43,8 +43,10 @@ Production needs both values, set in the deploy machine's environment.
 `STRIPE_SECRET_KEY` is the secret key or a restricted key from the API keys
 page of the Stripe dashboard. `STRIPE_WEBHOOK_SECRET` is the signing secret,
 which starts with `whsec_`, that the Stripe dashboard shows for the webhook
-endpoint added at `<app url>/billing/stripe/webhook`. "Webhooks" below lists
-the events to choose for the endpoint.
+endpoint. "Webhooks" below has the endpoint's address and the events to
+choose for it. The package has no key for a path or an address: the app
+mounts the router in `index.ts`, and passes the addresses Stripe returns a
+person to as arguments of `checkout` and `portalUrl`.
 
 ### Setup
 
@@ -61,7 +63,9 @@ billingStripe.configure(config.billingStripe);
 ### Routes
 
 The package has one router, with one route: `POST /webhook`, which Stripe
-posts events to. The app mounts the router in `index.ts`.
+posts events to. The route is relative to the path the app mounts the router
+at in `index.ts`. The path below is the `saas` scaffold's, and the webhook's
+address with it is the app's address followed by `/billing/stripe/webhook`.
 
 ```ts index.ts
 import { router as billingStripeRouter } from "@elements/billing-stripe/router";
@@ -136,20 +140,25 @@ The app writes the pages that sell a plan, and calls three functions of this
 package from them.
 
 `checkout` starts a Stripe Checkout session for a billing price and returns
-the address to send the buyer to. The call below is from
-`app/shared/checkout.ts` of the `saas` scaffold. `user` is the signed-in user,
-`appUrl` is the app's function that puts the app's address before a path,
-and `TRIAL_DAYS` and `pricingPath` are the app's own.
+the address to send the buyer to. Stripe sends the buyer to `successUrl`
+after paying and to `cancelUrl` when the buyer goes back. Each is a full
+address, which the app builds from `getAppUrl()` of `@elements/app` and a
+route of its own and passes as an argument. The call below is as
+`app/shared/checkout.ts` of an app writes it. `user` is the signed-in user,
+and `TRIAL_DAYS` and the two routes are the app's own.
 
 ```ts app/shared/checkout.ts
+import { getAppUrl } from "@elements/app";
+import * as billingStripe from "@elements/billing-stripe";
+
 const url = await billingStripe.checkout({
   userId: user.id,
   email: user.email,
   name: user.name,
   priceId,
   trialDays: TRIAL_DAYS,
-  successUrl: appUrl("/checkout/thanks"),
-  cancelUrl: appUrl(pricingPath(priceId)),
+  successUrl: `${getAppUrl()}/checkout/thanks`,
+  cancelUrl: `${getAppUrl()}/pricing?price=${priceId}`,
 });
 ```
 
@@ -177,13 +186,15 @@ const plan = await billing.currentPlan(user.id);
 
 `portalUrl` returns the address of Stripe's billing portal for a user, where
 the user changes their card, changes or cancels their subscription and reads
-their invoices. The `@rpc` function below is from
-`app/pages/account/home/rpc.ts` of the `saas` scaffold. A user who never started
-a checkout has no Stripe customer, and `portalUrl` throws a
-`NoStripeCustomerError` for that user.
+their invoices. `returnUrl` is the full address the portal's back link
+goes to, which the app builds from `getAppUrl()` and a route of its own. The
+`@rpc` function below is as `app/pages/account/home/rpc.ts` of an app writes
+it. It returns the address, and the page's template sends the browser to it.
+A user who never started a checkout has no Stripe customer, and `portalUrl`
+throws a `NoStripeCustomerError` for that user.
 
 ```ts app/pages/account/home/rpc.ts
-import config from "#config";
+import { getAppUrl } from "@elements/app";
 import * as billingStripe from "@elements/billing-stripe";
 import * as auth from "@elements/auth";
 
@@ -205,9 +216,7 @@ export async function openBillingPortal(): Promise<PortalAnswer> {
   }
 
   try {
-    const returnUrl = `${config.site.url.replace(/\/+$/, "")}/account`;
-
-    return { url: await billingStripe.portalUrl(user.id, returnUrl), problem: "" };
+    return { url: await billingStripe.portalUrl(user.id, `${getAppUrl()}/account`), problem: "" };
   } catch (error) {
     const known = error instanceof billingStripe.NoStripeCustomerError || error instanceof billingStripe.StripeError;
 
@@ -222,9 +231,6 @@ export async function openBillingPortal(): Promise<PortalAnswer> {
   }
 }
 ```
-
-`config.site.url` is the app's own config key for its address,
-`env("APP_URL", "http://localhost:4000")` in the `saas` scaffold.
 
 ## Tables
 
@@ -418,8 +424,8 @@ events.
 
 ### Catalog
 
-A person adds products and prices on billing's `products` page, routed at
-`<billing path>/products`. With the four hooks in "Integration"
+A person adds products and prices on billing's `products` page. With the
+four hooks in "Integration"
 passed to `billing.configure`, each save on that page is also a request to
 Stripe:
 
@@ -543,8 +549,9 @@ body as it was sent, and compares the result to the header with a
 constant-time comparison. A signature older than five minutes, or a body the
 secret did not sign, is answered with 400 and nothing is written.
 
-In the Stripe dashboard, add an endpoint at `<app url>/billing/stripe/webhook`
-with these events:
+In the Stripe dashboard, add an endpoint at the app's address followed by
+the path the app mounted the router at and `/webhook`, such as
+`https://app.example.com/billing/stripe/webhook`, with these events:
 
 | Event | What is written to billing |
 |---|---|
