@@ -19,7 +19,7 @@
     },
     exports: {
       ".": "./src/index.ts",
-      "./models": "./src/models.ts",
+      "./models": { browser: "./src/models.ts", default: "./src/models.ts" },
       "./templates/*": "./src/templates/*/index.ehtml",
       "./router": "./src/router.ts",
     },
