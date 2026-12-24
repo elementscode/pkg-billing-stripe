@@ -794,20 +794,30 @@ test("billing-stripe", () => {
         return { answer, result: webhookRoute(req, res as unknown as Response) };
       }
 
-      configure({ secretKey: "sk_test_recorded", webhookSecret: "" }, { fetch: stripe.fetch });
+      // A secret of three spaces is the case a person can sign for: the
+      // body below is signed with those three spaces, as the header Stripe
+      // would send for that secret.
+      for (const webhookSecret of ["", "   "]) {
+        configure({ secretKey: "sk_test_recorded", webhookSecret }, { fetch: stripe.fetch });
 
-      for (const signature of [signPayload(payload, ""), "", undefined]) {
-        const refused = post(signature);
+        for (const signature of [signPayload(payload, webhookSecret), "", undefined]) {
+          const refused = post(signature);
 
-        equal(await refused.result, undefined);
-        equal([refused.answer.status, refused.answer.sent], [400, "invalid signature"]);
+          equal(await refused.result, undefined, `webhookSecret ${JSON.stringify(webhookSecret)}`);
+          equal([refused.answer.status, refused.answer.sent], [400, "invalid signature"]);
+        }
+
+        // Nothing was read from Stripe and no row was written.
+        equal(stripe.calls.length, 0);
+        equal(listPayments().length, 0);
+        equal(listSubscriptions().length, 0);
+        equal(findPaymentByVendorId("stripe", "ch_C2"), undefined);
       }
-
-      equal(stripe.calls.length, 0);
-      equal(listPayments().length, 0);
 
       configure({ secretKey: "sk_test_recorded", webhookSecret: "whsec_recorded" }, { fetch: stripe.fetch });
 
+      // An event that was marked before is not handled again, so the payment
+      // this post writes also shows that no refused post marked evt_1.
       const accepted = post(signPayload(payload, "whsec_recorded"));
 
       equal(await accepted.result, "ok");
