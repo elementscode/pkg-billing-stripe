@@ -3,6 +3,9 @@
   description: "Stripe for @elements/billing. Customers pay and subscribe through Stripe Checkout, and Stripe's webhook records each payment and subscription.",
   keywords: ["credit card", "card payments", "recurring", "pay online", "payment processor", "accept payments"],
   version: "0.1.0",
+  engines: {
+    elements: ">=0.39.0-0",
+  },
   package: {
     peerDependencies: {
       "@elements/app": ">=0.35.0",
