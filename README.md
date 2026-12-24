@@ -2,11 +2,13 @@
 
 Stripe for `@elements/billing`. The package creates Stripe Checkout Sessions
 and billing portal sessions, creates billing's products and prices in Stripe,
-receives Stripe's webhook events and imports an account's history. It has no
-tables: it calls the functions `@elements/billing` exports, with `stripe` as
-the `vendor` of every row.
+receives Stripe's webhook events and imports an account's history. It stores
+every row through the functions `@elements/billing` exports, with `stripe` as
+the `vendor` of each.
 
-Install this when you have Stripe keys. Without it, billing's test checkout
+Its page: https://elements.dev/packages/@elements/billing-stripe
+
+Install this when you have Stripe keys. Until then, billing's test checkout
 takes the payment.
 
 ## Integration
@@ -44,8 +46,8 @@ billingStripe.configure(config.billingStripe);
 
 ### Routes
 
-The package has no page. It has one router, for Stripe's webhook, and the
-app writes the two routes that sell a price.
+The package has one router, for Stripe's webhook, and the app writes the two
+routes that sell a price.
 
 ```ts index.ts
 import { router as billingStripeRouter } from "@elements/billing-stripe/router";
@@ -102,11 +104,11 @@ cancellations and refunds.
 
 ### Menu
 
-The package has no page, so it adds no menu entry.
+The menu entries are the pages of `@elements/billing`.
 
 ### Hooks
 
-The package has no hook an app passes. It connects through four hooks of
+The package connects through four hooks of
 `billing.configure`, so that a product or price saved on billing's products
 page is created or changed in Stripe:
 
