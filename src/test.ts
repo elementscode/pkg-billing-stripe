@@ -1376,6 +1376,41 @@ test("billing-stripe", () => {
     });
   });
 
+  test("a checkout sends Stripe no email that is not one address", async () => {
+    const product = upsertProduct({ name: "Team plan" });
+    const price = upsertPrice({ productId: product.id, amountCents: 5000, interval: PriceInterval.Month });
+
+    const { stripe } = setUp({
+      "POST /v1/products": { body: PRODUCT },
+      "POST /v1/prices": { body: PRICE },
+      "POST /v1/customers": { body: CUSTOMER },
+      "POST /v1/checkout/sessions": { body: { id: "cs_test_1", url: "https://checkout.stripe.com/c/pay/cs_test_1" } },
+    });
+
+    await checkout({
+      userId: ADA,
+      email: "a@x.test, b@evil.test",
+      priceId: price.id,
+      successUrl: "https://app.example.com/thanks",
+      cancelUrl: "https://app.example.com/",
+    });
+
+    const made = stripe.calls.find((call) => call.path === "/v1/customers");
+
+    equal(made?.body.includes("email"), false);
+    equal(stripe.calls.some((call) => call.body.includes("evil.test")), false);
+    equal(customerFor(ADA)?.email, null);
+
+    // A customer Stripe holds with such text is recorded with no email.
+    setUp({
+      "GET /v1/customers/cus_LIST": { body: { ...CUSTOMER, id: "cus_LIST", email: "c@x.test\nBcc: d@evil.test" } },
+      "GET /v1/subscriptions/sub_S1": { body: { ...SUBSCRIPTION, customer: "cus_LIST" } },
+    });
+
+    equal(await handleEvent(event("evt_f_1", "customer.subscription.created", "sub_S1")), true);
+    equal(findCustomerByVendorId("stripe", "cus_LIST")?.email, null);
+  });
+
   test("a request Stripe answers with 429", () => {
     const LIMITED = { status: 429, headers: { "retry-after": "0" }, body: { error: { message: "Too many requests" } } };
 

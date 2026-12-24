@@ -1,4 +1,4 @@
-import { ForbiddenError, session, test, equal, throwsAsync } from "@elements/app";
+import { AuthError, session, test, equal, throwsAsync } from "@elements/app";
 import { BillingAction, BillingHooks, BillingOptions, configure as setBillingHooks } from "@elements/billing";
 import { configure } from "./configure";
 import { StripeRequest, StripeResponse } from "./models";
@@ -53,7 +53,7 @@ test("importNow", () => {
     }
 
     equal(session.isLoggedIn(), false);
-    equal(thrown instanceof ForbiddenError, true);
+    equal(thrown instanceof AuthError, true);
     equal(asked, 0);
     equal(requests, 0);
   });
