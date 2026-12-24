@@ -127,8 +127,8 @@ Billing's `onPaid`, `onRefunded`, `onPayout`, `onPayoutChanged` and
 change to the app, because every row this package writes goes through
 billing.
 
-The saas scaffold shows this package in a full app:
-`apps/saas/setup/packages.ts` and `apps/saas/app/shared/checkout.ts`.
+`elements scaffold show saas` describes the saas scaffold, which uses this
+package in `setup/packages.ts` and `app/shared/checkout.ts`.
 
 ## Exports
 
