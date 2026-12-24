@@ -1,4 +1,4 @@
-import { test, equal, throwsAsync } from "@elements/app";
+import { Request, Response, test, equal, throwsAsync } from "@elements/app";
 import {
   Payment,
   PaymentState,
@@ -39,7 +39,7 @@ import { NoStripeCustomerError, portalUrl } from "./portal";
 import { importHistory } from "./import";
 import { RefundProgress, StripeEvent, StripeRequest, StripeResponse } from "./models";
 import { signPayload, verifySignature } from "./signature";
-import { handleEvent, receiveWebhook } from "./webhook";
+import { handleEvent, receiveWebhook, webhookRoute } from "./webhook";
 import { currencyOf, payoutStatusOf, priceIntervalOf, refundProgressOf, subscriptionStatusOf } from "./words";
 
 /** The message of what the call throws, or "" when it throws nothing. */
@@ -739,6 +739,80 @@ test("billing-stripe", () => {
       equal(await receiveWebhook(Buffer.from(payload), undefined), false);
       equal(stripe.calls.length, 0);
       equal(listPayments().length, 0);
+    });
+
+    test("with no webhook secret every body is refused, also one signed with the empty key", async () => {
+      const { stripe } = setUp(BY_ID);
+
+      const payload = JSON.stringify(event("evt_1", "charge.succeeded", "ch_C2"));
+      const body = Buffer.from(payload);
+
+      for (const webhookSecret of ["", "   ", undefined]) {
+        configure({ secretKey: "sk_test_recorded", webhookSecret }, { fetch: stripe.fetch });
+
+        equal(await receiveWebhook(body, signPayload(payload, "")), false);
+        equal(await receiveWebhook(body, signPayload(payload, webhookSecret ?? "")), false);
+        equal(await receiveWebhook(body, signPayload(payload, "whsec_recorded")), false);
+        equal(await receiveWebhook(body, ""), false);
+        equal(await receiveWebhook(body, undefined), false);
+        equal(verifySignature(payload, signPayload(payload, webhookSecret ?? ""), webhookSecret as string), false);
+      }
+
+      // configure() with no options is an app that passed no webhook secret.
+      configure(undefined, { fetch: stripe.fetch });
+
+      equal(await receiveWebhook(body, signPayload(payload, "")), false);
+      equal(stripe.calls.length, 0);
+      equal(listPayments().length, 0);
+    });
+
+    test("the route answers 400 with no webhook secret, and handles a signed body with one", async () => {
+      const { stripe } = setUp(BY_ID);
+
+      const payload = JSON.stringify(event("evt_1", "charge.succeeded", "ch_C2"));
+
+      function post(signature: string | undefined) {
+        const answer = { status: 0, sent: "" };
+
+        const req = {
+          headers: signature === undefined ? {} : { "stripe-signature": signature },
+          bytes: () => Buffer.from(payload),
+          bytesAsync: async () => Buffer.from(payload),
+        } as unknown as Request;
+
+        const res = {
+          status(code: number) {
+            answer.status = code;
+
+            return res;
+          },
+          send(text: string) {
+            answer.sent = text;
+          },
+        };
+
+        return { answer, result: webhookRoute(req, res as unknown as Response) };
+      }
+
+      configure({ secretKey: "sk_test_recorded", webhookSecret: "" }, { fetch: stripe.fetch });
+
+      for (const signature of [signPayload(payload, ""), "", undefined]) {
+        const refused = post(signature);
+
+        equal(await refused.result, undefined);
+        equal([refused.answer.status, refused.answer.sent], [400, "invalid signature"]);
+      }
+
+      equal(stripe.calls.length, 0);
+      equal(listPayments().length, 0);
+
+      configure({ secretKey: "sk_test_recorded", webhookSecret: "whsec_recorded" }, { fetch: stripe.fetch });
+
+      const accepted = post(signPayload(payload, "whsec_recorded"));
+
+      equal(await accepted.result, "ok");
+      equal(accepted.answer.status, 0);
+      equal(listPayments().length, 1);
     });
   });
 

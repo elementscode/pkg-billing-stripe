@@ -35,7 +35,9 @@ export function verifySignature(
   secret: string,
   now: Date = new Date(),
 ): boolean {
-  if (!header || !secret) {
+  // With no webhook secret, or one of only spaces, nothing is computed or
+  // compared: anyone can make the HMAC of an empty key.
+  if (!header || typeof secret !== "string" || secret.trim() === "") {
     return false;
   }
 
