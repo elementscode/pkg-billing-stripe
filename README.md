@@ -6,6 +6,9 @@ receives Stripe's webhook events and imports an account's history. It has no
 tables: it calls the functions `@elements/billing` exports, with `stripe` as
 the `vendor` of every row.
 
+Install this when you have Stripe keys. Without it, billing's test checkout
+takes the payment.
+
 ## Integration
 
 ### Install
