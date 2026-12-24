@@ -31,11 +31,9 @@ billingStripe: {
 },
 ```
 
-The package needs a Stripe test key, which starts with `sk_test_`, as
-`STRIPE_SECRET_KEY`. On your own machine, set it in the shell that runs
-`elements start`. For a deploy, set `STRIPE_SECRET_KEY` in
-`config/env/production.env`. `webhookSecret` is needed on a machine Stripe
-can post to: see Webhooks.
+The package needs a Stripe test key, which starts with `sk_test_`, in
+`config/env/development.env` as `STRIPE_SECRET_KEY`. `webhookSecret` is
+needed on a machine Stripe can post to: see Webhooks.
 
 ### Setup
 
