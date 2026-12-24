@@ -1,6 +1,6 @@
 {
   name: "@elements/billing-stripe",
-  description: "Stripe for @elements/billing: Stripe Checkout, the billing portal, the webhook that records payments and subscriptions, and an import of the account's history.",
+  description: "Stripe for @elements/billing: Stripe Checkout for payments and subscription plans, the billing portal, the webhook that records payments and subscriptions, and an import of past Stripe history.",
   version: "0.1.0",
   package: {
     peerDependencies: {
