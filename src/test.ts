@@ -1789,5 +1789,74 @@ test("billing-stripe", () => {
       equal(findSubscriptionByVendorId("stripe", "sub_S1")?.priceId, price.id);
       equal(listPrices().length, 1);
     });
+
+    /* Handles a subscription event whose Stripe customer and subscription
+       both carry `named` as the billing customer id and the billing price id
+       of their metadata, or carry no metadata when `named` is undefined.
+       `named` names no row, so the event is handled as one with no metadata
+       is: the Stripe customer gets a billing customer of its own, the price
+       is saved from the subscription's item, and the event is marked once. */
+    async function handlesUnknownId(eventId: string, named: string | undefined) {
+      const metadata = named === undefined ? undefined : { billingCustomerId: named, billingPriceId: named };
+
+      setUp({
+        ...BY_ID,
+        "GET /v1/customers/cus_A1": { body: { ...CUSTOMER, metadata } },
+        "GET /v1/subscriptions/sub_S1": { body: { ...SUBSCRIPTION, metadata } },
+      });
+
+      const ada = upsertCustomer({ email: "ada@example.com", userId: ADA });
+
+      equal(await handleEvent(event(eventId, "customer.subscription.created", "sub_S1")), true);
+
+      equal(customerFor(ADA)?.id, ada.id);
+      equal(customerFor(ADA)?.vendorId, null);
+      equal(listCustomers().length, 2);
+
+      const subscription = findSubscriptionByVendorId("stripe", "sub_S1");
+
+      equal(subscription?.customerId, findCustomerByVendorId("stripe", "cus_A1")?.id);
+      equal(listPrices().length, 1);
+      equal(subscription?.priceId, listPrices()[0].id);
+      equal(listPrices()[0].vendorId, "price_M1");
+
+      // The same event sent again is not handled again.
+      equal(await handleEvent(event(eventId, "customer.subscription.created", "sub_S1")), false);
+      equal(listSubscriptions().length, 1);
+    }
+
+    test("an event whose metadata id is 36 hyphens is handled as one whose id names no row", async () => {
+      await handlesUnknownId("evt_uuid_1", "-".repeat(36));
+    });
+
+    test("an event whose metadata id is hex with its hyphens in other places is handled as one whose id names no row", async () => {
+      await handlesUnknownId("evt_uuid_2", "0-19b00000000-7000-8000-000000000001");
+    });
+
+    test("an event whose metadata id is a uuid of no row is handled as one whose id names no row", async () => {
+      await handlesUnknownId("evt_uuid_3", "019b0000-0000-7000-8000-00000000dead");
+    });
+
+    test("an event with no metadata is handled with no id to look up", async () => {
+      await handlesUnknownId("evt_uuid_4", undefined);
+    });
+
+    test("a finished session whose client_reference_id and metadata are 36 hyphens is confirmed and ties no customer", async () => {
+      const named = "-".repeat(36);
+      const ada = upsertCustomer({ email: "ada@example.com", userId: ADA });
+
+      setUp({
+        ...BY_ID,
+        "GET /v1/checkout/sessions/cs_test_1": {
+          body: { ...FINISHED_SESSION, client_reference_id: named, metadata: { billingCustomerId: named } },
+        },
+      });
+
+      equal(await confirmCheckout("cs_test_1"), true);
+      equal(customerFor(ADA)?.id, ada.id);
+      equal(customerFor(ADA)?.vendorId, null);
+      equal(listCustomers().length, 2);
+      equal(findSubscriptionByVendorId("stripe", "sub_S1")?.customerId, findCustomerByVendorId("stripe", "cus_A1")?.id);
+    });
   });
 });

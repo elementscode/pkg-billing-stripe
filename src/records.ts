@@ -1,3 +1,4 @@
+import { NotFoundError } from "@elements/app";
 import {
   Customer,
   Payment,
@@ -57,29 +58,47 @@ function toDateOrNull(seconds: number | null | undefined): Date | null {
   return seconds ? toDate(seconds) : null;
 }
 
+/* A uuid as billing writes one: 8, 4, 4, 4 and 12 hex digits with a hyphen
+   between each group. */
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 /* The billing row with an id, or undefined when the id names none. An id
-   from Stripe metadata is only as good as whoever wrote the metadata. */
+   from Stripe metadata is only as good as whoever wrote the metadata, so an
+   id that is not a uuid is given to no query: these run inside the
+   transaction of an event, and a statement Postgres refuses there fails
+   every statement after it. Billing's find functions throw a NotFoundError
+   for a uuid of no row, after a select that ran and returned no row. Only
+   that error is taken as undefined, and an error from Postgres is thrown
+   on. */
 function customerWithId(id: string | undefined): Customer | undefined {
-  if (!id || !/^[0-9a-f-]{36}$/i.test(id)) {
+  if (!id || !UUID.test(id)) {
     return undefined;
   }
 
   try {
     return findCustomer(id);
-  } catch {
-    return undefined;
+  } catch (error) {
+    if (error instanceof NotFoundError) {
+      return undefined;
+    }
+
+    throw error;
   }
 }
 
 function priceWithId(id: string | undefined): Price | undefined {
-  if (!id || !/^[0-9a-f-]{36}$/i.test(id)) {
+  if (!id || !UUID.test(id)) {
     return undefined;
   }
 
   try {
     return findPrice(id);
-  } catch {
-    return undefined;
+  } catch (error) {
+    if (error instanceof NotFoundError) {
+      return undefined;
+    }
+
+    throw error;
   }
 }
 
