@@ -98,6 +98,11 @@ The webhook has no session and checks Stripe's signature. An app whose
 middleware sends signed-out requests to sign in lists
 `/billing/stripe/webhook` with its public paths.
 
+Stripe bills each renewal, and the webhook records the renewal's payment.
+`confirmCheckout` records the first payment only. On a development machine,
+which receives no webhook, `importNow` or `importHistory` records what
+Stripe did after the checkout: renewals, cancellations and refunds.
+
 ### Menu
 
 The package has no page, so it adds no menu entry.
@@ -125,62 +130,6 @@ billing.
 The saas scaffold shows this package in a full app:
 `apps/saas/setup/packages.ts` and `apps/saas/app/shared/checkout.ts`.
 
-## Enums
-
-Billing stores no Stripe word. `src/words.ts` has one function for each kind
-of object. A word that is not in the table throws an error that names the
-word, and the row is not written.
-
-| Function | Stripe's word | Billing's member |
-|---|---|---|
-| `subscriptionStatusOf` | `incomplete` | `SubscriptionStatus.Incomplete` |
-| | `incomplete_expired`, `canceled` | `SubscriptionStatus.Canceled` |
-| | `trialing` | `SubscriptionStatus.Trialing` |
-| | `active` | `SubscriptionStatus.Active` |
-| | `past_due` | `SubscriptionStatus.PastDue` |
-| | `unpaid` | `SubscriptionStatus.Unpaid` |
-| | `paused` | `SubscriptionStatus.Paused` |
-| `payoutStatusOf` | `pending` | `PayoutStatus.Pending` |
-| | `in_transit` | `PayoutStatus.InTransit` |
-| | `paid` | `PayoutStatus.Paid` |
-| | `canceled` | `PayoutStatus.Canceled` |
-| | `failed` | `PayoutStatus.Failed` |
-| `priceIntervalOf` | `month` | `PriceInterval.Month` |
-| | `year` | `PriceInterval.Year` |
-| | `day`, `week` | null: billing has no such interval, so the price adds nothing to recurring revenue |
-| `refundProgressOf` | `succeeded`, or no status | `RefundProgress.Succeeded`: the refund is recorded |
-| | `pending`, `requires_action` | `RefundProgress.Waiting`: a `StripeNotReadyError` |
-| | `failed`, `canceled` | `RefundProgress.Failed`: no money was returned, so nothing is recorded |
-
-`currencyOf` writes Stripe's `usd` as `USD`, the form billing stores.
-
-## Configuration
-
-`configure(opts?: Partial<StripeOptions>, hooks?: StripeHooks): void`
-
-| Option | Type | Default | What it sets |
-|---|---|---|---|
-| `secretKey` | `string` | `""` | A Stripe secret key or restricted key, sent in the `Authorization` header of each request. It is never logged and never in an error message. |
-| `webhookSecret` | `string` | `""` | The signing secret of the webhook endpoint, which starts with `whsec_`. |
-
-- With no `secretKey`, `isConfigured()` returns false, `pushProduct` and
-  `pushPrice` do nothing, and `checkout`, `confirmCheckout`, `portalUrl`,
-  `importHistory` and `importNow` throw a `StripeNotConfiguredError`.
-- A deployed app reads both values from the deploy machine's environment.
-- Every request names Stripe API version `2024-06-20`.
-
-## Hooks
-
-| Hook | Type | What it does |
-|---|---|---|
-| `fetch` | `(url: string, request: StripeRequest) => Promise<StripeResponse>` | Sends each request to Stripe in place of the global `fetch`. The package's tests pass one that answers with recorded responses. An app passes none. |
-
-## Permissions
-
-The package has no `authorize` hook. `importNow` calls billing's `authorize`
-with `BillingAction.Import` first, and imports only when the app's hook
-returns `true`.
-
 ## Exports
 
 Every function has the `@server` build tag. Each returns a promise unless
@@ -190,13 +139,13 @@ its row says "Returns a value".
 |---|---|
 | `checkout(input)` | Starts a checkout of a billing price and returns the Stripe Checkout URL. |
 | `confirmCheckout(sessionId)` | Reads a Checkout Session from Stripe. When the buyer finished it, records its subscription, and its payment when Stripe has made the charge's balance transaction, and returns true. Returns false and writes no row for a session that is not finished, an id Stripe does not know and text that is not a session id. |
-| `portalUrl(userId, returnUrl)` | Creates a session of Stripe's billing portal for the user's Stripe customer and returns its URL, which opens the portal once. `returnUrl` is the full address of the portal's back link. Throws a `NoStripeCustomerError` for a user who never started a checkout. |
+| `portalUrl(userId, returnUrl)` | Creates a session of Stripe's billing portal for the user's Stripe customer and returns its URL, which opens the portal once. `returnUrl` is the full address of the portal's back link. Throws a `NoStripeCustomerError` for a user who never started a checkout. The package has no cancel function: the user cancels in the portal, and the portal settings of the Stripe account decide whether the subscription ends at once or at the end of the paid period. |
 | `isConfigured()` | Whether a `secretKey` was passed to `configure`. Returns a value. |
 | `isTestMode()` | Whether the `secretKey` starts with `sk_test_` or `rk_test_`. Returns a value. |
 | `pushProduct(product)`, `pushPrice(price)` | Billing's `onProductSaved` and `onPriceSaved` hooks. Each calls `productInStripe` or `priceInStripe` when a `secretKey` is set. |
 | `productUrl(product)`, `priceUrl(price)` | Billing's `productUrl` and `priceUrl` hooks: the address of the row's page in the Stripe dashboard, in test mode for a test key, or null for a row with no Stripe id. Each returns a value. |
 | `productInStripe(product)`, `priceInStripe(price)` | Creates a billing product or price in Stripe and saves the Stripe id on the billing row. For a row that has a Stripe id, updates the Stripe product's name, description, features and `active`, or the Stripe price's `active`. Returns the billing row. |
-| `importHistory(options?)` | Reads the account's history from Stripe, from `options.since` when given, and records it in billing. Returns `ImportCounts`: the number of `customers`, `products`, `prices`, `subscriptions`, `payments`, `refunds` and `payouts` it added, and `notReady`. |
+| `importHistory(options?)` | Reads the account's history from Stripe, from `options.since`, a `Date`, when given, and records it in billing. Returns `ImportCounts`: the number of `customers`, `products`, `prices`, `subscriptions`, `payments`, `refunds` and `payouts` it added, and `notReady`. |
 | `importNow()` | The `@rpc` form of `importHistory()`. |
 | `ImportStripeHistoryJob` | A job whose `run()` calls `importHistory()`. |
 | `handleEvent(event)` | Writes the records of one verified Stripe event to billing. Returns false, and writes no row, for an event id it has seen before. |
@@ -306,6 +255,27 @@ import { ImportStripeHistoryJob } from "@elements/billing-stripe";
 app.cron("every day at 3am", "stripe import", () => new ImportStripeHistoryJob().schedule());
 ```
 
+## Hooks
+
+| Hook | Type | What it does |
+|---|---|---|
+| `fetch` | `(url: string, request: StripeRequest) => Promise<StripeResponse>` | Sends each request to Stripe in place of the global `fetch`. The package's tests pass one that answers with recorded responses. An app passes none. |
+
+## Configuration
+
+`configure(opts?: Partial<StripeOptions>, hooks?: StripeHooks): void`
+
+| Option | Type | Default | What it sets |
+|---|---|---|---|
+| `secretKey` | `string` | `""` | A Stripe secret key or restricted key, sent in the `Authorization` header of each request. It is never logged and never in an error message. |
+| `webhookSecret` | `string` | `""` | The signing secret of the webhook endpoint, which starts with `whsec_`. |
+
+- With no `secretKey`, `isConfigured()` returns false, `pushProduct` and
+  `pushPrice` do nothing, and `checkout`, `confirmCheckout`, `portalUrl`,
+  `importHistory` and `importNow` throw a `StripeNotConfiguredError`.
+- A deployed app reads both values from the deploy machine's environment.
+- Every request names Stripe API version `2024-06-20`.
+
 ## Webhooks
 
 | Route | What it does |
@@ -325,7 +295,7 @@ dashboard then shows the endpoint's signing secret, the value of
 | `charge.succeeded`, `charge.updated` | The charge as a payment, with its fee from the balance transaction. Stripe sends `charge.updated` when it has made the balance transaction of a charge that succeeded without one. |
 | `charge.refunded` | Each refund of the charge. |
 | `refund.updated`, `charge.refund.updated` | The refund the event names, when its status is `succeeded`. |
-| `customer.subscription.created`, `customer.subscription.updated`, `customer.subscription.deleted` | The subscription with its status, period end, cancel time, start, trial end, quantity and end. A change a user makes in the billing portal arrives as one of these. |
+| `customer.subscription.created`, `customer.subscription.updated`, `customer.subscription.deleted` | The subscription with its status, period end, cancel time, start, trial end, quantity and end. A change a user makes in the billing portal arrives as one of these. A subscription canceled at the end of its period is written with `canceledAt` set and its status unchanged, so billing's `currentPlan` returns the plan until Stripe sends `customer.subscription.deleted`. |
 | `payout.paid` | The payout. |
 | `payout.failed`, `payout.canceled` | The new status of a payout billing has recorded, through billing's `changePayoutStatus`, which calls the app's `onPayoutChanged` hook. A payout billing has not recorded is not written. |
 
@@ -339,6 +309,41 @@ dashboard then shows the endpoint's signing secret, the value of
 - A charge with no balance transaction yet and a pending refund throw a
   `StripeNotReadyError`, so a later delivery records them. A refund that
   failed or was canceled is marked as handled and not recorded.
+
+## Permissions
+
+The package has no `authorize` hook. `importNow` calls billing's `authorize`
+with `BillingAction.Import` first, and imports only when the app's hook
+returns `true`.
+
+## Enums
+
+Billing stores no Stripe word. `src/words.ts` has one function for each kind
+of object. A word that is not in the table throws an error that names the
+word, and the row is not written.
+
+| Function | Stripe's word | Billing's member |
+|---|---|---|
+| `subscriptionStatusOf` | `incomplete` | `SubscriptionStatus.Incomplete` |
+| | `incomplete_expired`, `canceled` | `SubscriptionStatus.Canceled` |
+| | `trialing` | `SubscriptionStatus.Trialing` |
+| | `active` | `SubscriptionStatus.Active` |
+| | `past_due` | `SubscriptionStatus.PastDue` |
+| | `unpaid` | `SubscriptionStatus.Unpaid` |
+| | `paused` | `SubscriptionStatus.Paused` |
+| `payoutStatusOf` | `pending` | `PayoutStatus.Pending` |
+| | `in_transit` | `PayoutStatus.InTransit` |
+| | `paid` | `PayoutStatus.Paid` |
+| | `canceled` | `PayoutStatus.Canceled` |
+| | `failed` | `PayoutStatus.Failed` |
+| `priceIntervalOf` | `month` | `PriceInterval.Month` |
+| | `year` | `PriceInterval.Year` |
+| | `day`, `week` | null: billing has no such interval, so the price adds nothing to recurring revenue |
+| `refundProgressOf` | `succeeded`, or no status | `RefundProgress.Succeeded`: the refund is recorded |
+| | `pending`, `requires_action` | `RefundProgress.Waiting`: a `StripeNotReadyError` |
+| | `failed`, `canceled` | `RefundProgress.Failed`: no money was returned, so nothing is recorded |
+
+`currencyOf` writes Stripe's `usd` as `USD`, the form billing stores.
 
 ## Tests
 
