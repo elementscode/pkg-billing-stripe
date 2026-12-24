@@ -1,6 +1,7 @@
 {
   name: "@elements/billing-stripe",
   description: "Stripe for @elements/billing: Stripe Checkout for payments and subscription plans, the billing portal, the webhook that records payments and subscriptions, and an import of past Stripe history.",
+  keywords: ["credit card", "card payments", "recurring", "pay online", "payment processor", "accept payments"],
   version: "0.1.0",
   package: {
     peerDependencies: {
