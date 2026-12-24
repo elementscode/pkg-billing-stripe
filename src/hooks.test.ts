@@ -11,6 +11,9 @@ const ADA = "019b0000-0000-7000-8000-0000000000a1";
 /* The paths of the requests sent to Stripe, in order. */
 let sent: string[] = [];
 
+/* The form fields of the last request that made a checkout session. */
+let sessionBody = "";
+
 /* What Stripe answers a request to each path with. */
 const ANSWERS: Record<string, unknown> = {
   "/v1/products": { id: "prod_H1", created: 1700000000, name: "Team", active: true },
@@ -33,10 +36,19 @@ async function fakeStripe(url: string, request: StripeRequest): Promise<StripeRe
 
   sent.push(path);
 
+  if (path === "/v1/checkout/sessions") {
+    sessionBody = decodeURIComponent(request.body ?? "");
+  }
+
+  // Each product and price Stripe makes has an id of its own.
+  const made = sent.length;
+  const answer = ANSWERS[path] as { id: string };
+  const unique = path === "/v1/products" || path === "/v1/prices" ? { ...answer, id: `${answer.id}_${made}` } : answer;
+
   return {
     status: 200,
     headers: { get: () => null },
-    json: async () => ANSWERS[path],
+    json: async () => unique,
   };
 }
 
@@ -73,7 +85,16 @@ test("billing's customer pages with Stripe", () => {
 
     equal(await billing.startCheckout(price.id), { vendorUrl: "https://checkout.stripe.example/c/cs_H1" });
     equal(sent.includes("/v1/checkout/sessions"), true);
+    equal(sessionBody.includes("trial_period_days"), false);
     equal(billing.testCheckoutOpen(), false);
+
+    // A product with a trial gives Stripe the same number of days.
+    const trial = billing.upsertProduct({ name: "Company", trialDays: 14 });
+    const trialPrice = billing.upsertPrice({ productId: trial.id, amountCents: 9000, interval: PriceInterval.Month });
+
+    await billing.startCheckout(trialPrice.id);
+
+    equal(sessionBody.includes("subscription_data[trial_period_days]=14"), true);
 
     let refused: unknown = null;
 

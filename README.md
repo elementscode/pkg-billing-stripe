@@ -169,7 +169,10 @@ the counts.
 
 `checkout` takes `{ userId, email, priceId, successUrl, cancelUrl, name?,
 quantity?, trialDays? }`. `quantity` is 1 when left out, and `trialDays`
-starts a subscription with a trial.
+starts a subscription with a trial. The request of billing's `checkout`
+hook has the `trialDays` of the billing product, so the hook above gives
+Stripe the trial billing's pages show, and an app passes no number of its
+own.
 
 - It finds or adds the billing customer with that `userId`. The customer's
   first checkout creates a Stripe customer.

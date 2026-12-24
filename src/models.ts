@@ -138,7 +138,10 @@ export interface StripePortalSession {
  * and where Stripe sends them afterwards. successUrl is given
  * `session_id={CHECKOUT_SESSION_ID}` when it does not name the session
  * itself, and Stripe puts the session's id there. trialDays starts a
- * subscription with a trial of that many days.
+ * subscription with a trial of that many days, and null or left out starts
+ * none. The request billing's `checkout` hook is given has the product's
+ * trialDays, so an app that spreads the request gives Stripe the trial
+ * billing shows on its pages.
  */
 export interface CheckoutInput {
   userId: string;
@@ -148,7 +151,7 @@ export interface CheckoutInput {
   successUrl: string;
   cancelUrl: string;
   quantity?: number;
-  trialDays?: number;
+  trialDays?: number | null;
 }
 
 export interface StripePaymentIntent {
