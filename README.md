@@ -114,6 +114,23 @@ page is created or changed in Stripe:
   priceUrl: billingStripe.priceUrl,
 ```
 
+Two more hooks of `billing.configure` send billing's customer pages to
+Stripe. `checkout` sends the subscribe page to Stripe Checkout, and
+`manageUrl` gives the subscription page the billing portal. `checkout` is
+passed only with a Stripe key, so an app with no key keeps billing's test
+checkout. `getAppUrl` is imported from `@elements/app`, and the three
+addresses are routes of the app.
+
+```ts setup/packages.ts
+  checkout: !billingStripe.isConfigured() ? undefined : (request) => billingStripe.checkout({
+    ...request,
+    email: request.email ?? "",
+    successUrl: `${getAppUrl()}/thanks`,
+    cancelUrl: `${getAppUrl()}/plans`,
+  }),
+  manageUrl: (userId) => billingStripe.portalUrl(userId, `${getAppUrl()}/subscription`),
+```
+
 Every row the package writes goes through billing, so billing's `onPaid`,
 `onRefunded`, `onPayout`, `onPayoutChanged` and `onPlanChanged` hooks report
 each Stripe payment, refund, payout and plan change to the app.
@@ -273,6 +290,6 @@ error that names the word, and the row is not written.
 
 ## Tests
 
-`elements test` runs `src/test.ts`, `src/retry.test.ts` and
-`src/rpc.test.ts`. Every Stripe request in them is answered from recorded
+`elements test` runs `src/test.ts`, `src/retry.test.ts`, `src/rpc.test.ts`
+and `src/hooks.test.ts`. Every Stripe request in them is answered from recorded
 response objects, so the tests send nothing to Stripe.
