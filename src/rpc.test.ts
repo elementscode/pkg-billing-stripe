@@ -1,5 +1,5 @@
-import { test, equal, throwsAsync } from "@elements/app";
-import { BillingAction, configure as configureBilling } from "@elements/billing";
+import { ForbiddenError, session, test, equal, throwsAsync } from "@elements/app";
+import { BillingAction, BillingHooks, BillingOptions, configure as setBillingHooks } from "@elements/billing";
 import { configure } from "./configure";
 import { StripeRequest, StripeResponse } from "./models";
 import { importNow } from "./rpc";
@@ -13,7 +13,51 @@ async function emptyStripe(url: string, request: StripeRequest): Promise<StripeR
   };
 }
 
+/*
+ * Sets billing up as an app does and signs a user in, because billing
+ * refuses a request with no user before it asks a hook. A test starts with
+ * nobody signed in.
+ */
+function configureBilling(opts?: BillingOptions, fns?: BillingHooks): void {
+  session.login("019b0000-0000-7000-8000-0000000000a1");
+  setBillingHooks(opts, fns);
+}
+
 test("importNow", () => {
+  test("signed out it refuses with a hook that allows everything, the hook is not called and Stripe is not asked", async () => {
+    let asked = 0;
+    let requests = 0;
+
+    setBillingHooks({}, {
+      authorize: () => {
+        asked += 1;
+
+        return true;
+      },
+    });
+
+    configure({ secretKey: "sk_test_x" }, {
+      fetch: (url, request) => {
+        requests += 1;
+
+        return emptyStripe(url, request);
+      },
+    });
+
+    let thrown: unknown = null;
+
+    try {
+      await importNow();
+    } catch (error) {
+      thrown = error;
+    }
+
+    equal(session.isLoggedIn(), false);
+    equal(thrown instanceof ForbiddenError, true);
+    equal(asked, 0);
+    equal(requests, 0);
+  });
+
   test("it refuses when the app passed billing no authorize function", async () => {
     configureBilling();
     configure({ secretKey: "sk_test_x" }, { fetch: emptyStripe });

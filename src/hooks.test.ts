@@ -1,4 +1,4 @@
-import { ForbiddenError, test, equal } from "@elements/app";
+import { ForbiddenError, session, test, equal } from "@elements/app";
 import * as billing from "@elements/billing";
 import { PriceInterval } from "@elements/billing/models";
 import { checkout } from "./checkout";
@@ -59,6 +59,10 @@ async function fakeStripe(url: string, request: StripeRequest): Promise<StripeRe
  * a Stripe key, so an app with no key keeps billing's test checkout.
  */
 function connect(): void {
+  // A test starts with no session, and billing refuses a request without
+  // one before it asks a hook.
+  session.login(ADA);
+
   billing.configure({}, {
     authorize: () => true,
     currentUserId: () => ADA,
