@@ -1,4 +1,4 @@
-import { Request, Response, test, equal, throwsAsync } from "@elements/app";
+import { Request, Response, session, test, equal, throwsAsync } from "@elements/app";
 import {
   Payment,
   PaymentState,
@@ -33,7 +33,7 @@ import {
 } from "@elements/billing";
 import { priceUrl, productUrl, pushPrice, pushProduct } from "./catalog";
 import { checkout, confirmCheckout } from "./checkout";
-import { StripeError, StripeNotReadyError } from "./client";
+import { RATE_LIMIT_RETRIES, StripeError, StripeNotReadyError, retryWait, stripeGet, stripePost } from "./client";
 import { StripeNotConfiguredError, configure, isConfigured, isTestMode } from "./configure";
 import { NoStripeCustomerError, portalUrl } from "./portal";
 import { importHistory } from "./import";
@@ -1294,6 +1294,61 @@ test("billing-stripe", () => {
       equal(await currentPlan(ADA), null);
     });
 
+    test("a session from a Payment Link that names another person's billing customer ties nothing to that person", async () => {
+      const product = upsertProduct({ name: "Team plan", vendor: "stripe", vendorId: "prod_T1" });
+
+      upsertPrice({
+        productId: product.id,
+        amountCents: 5000,
+        interval: PriceInterval.Month,
+        vendor: "stripe",
+        vendorId: "price_M1",
+      });
+
+      // Ada has a billing customer and has never been to Stripe.
+      const ada = upsertCustomer({ email: "ada@example.com", userId: ADA });
+
+      // A stranger pays through a Payment Link with Ada's customer id in its
+      // address. Stripe copies it to client_reference_id. The session has no
+      // metadata, because a buyer cannot write any.
+      const STRANGER = { ...CUSTOMER, id: "cus_STRANGER", email: "stranger@example.com", name: "Stranger" };
+
+      const linked = {
+        ...FINISHED_SESSION,
+        id: "cs_test_link",
+        customer: "cus_STRANGER",
+        client_reference_id: ada.id,
+        metadata: {},
+      };
+
+      setUp({
+        ...BY_ID,
+        "GET /v1/customers/cus_STRANGER": { body: STRANGER },
+        "GET /v1/subscriptions/sub_S1": { body: { ...SUBSCRIPTION, customer: "cus_STRANGER" } },
+        "GET /v1/charges/ch_C1": { body: { ...CHARGE, customer: "cus_STRANGER" } },
+        "GET /v1/checkout/sessions/cs_test_link": { body: linked },
+      });
+
+      equal(await confirmCheckout("cs_test_link"), true);
+
+      // Ada's row is as it was: no Stripe customer, her own email, no plan.
+      equal(customerFor(ADA)?.id, ada.id);
+      equal(customerFor(ADA)?.vendorId, null);
+      equal(customerFor(ADA)?.email, "ada@example.com");
+      equal(await currentPlan(ADA), null);
+
+      // The stranger's subscription is on a customer of its own, with no user.
+      const stranger = findCustomerByVendorId("stripe", "cus_STRANGER");
+
+      equal(stranger?.userId, null);
+      equal(findSubscriptionByVendorId("stripe", "sub_S1")?.customerId, stranger?.id);
+      equal(listCustomers().length, 2);
+
+      // The webhook's event for the same session ties nothing either.
+      equal(await handleEvent(event("evt_l10_1", "checkout.session.completed", "cs_test_link")), true);
+      equal(customerFor(ADA)?.vendorId, null);
+    });
+
     test("a session whose customer billing has no Stripe id for is tied by its client_reference_id", async () => {
       const product = upsertProduct({ name: "Team plan", vendor: "stripe", vendorId: "prod_T1" });
 
@@ -1309,13 +1364,168 @@ test("billing-stripe", () => {
 
       setUp({
         ...BY_ID,
-        "GET /v1/checkout/sessions/cs_test_1": { body: { ...FINISHED_SESSION, client_reference_id: ada.id } },
+        "GET /v1/checkout/sessions/cs_test_1": {
+          body: { ...FINISHED_SESSION, client_reference_id: ada.id, metadata: { billingCustomerId: ada.id } },
+        },
       });
 
       equal(await confirmCheckout("cs_test_1"), true);
       equal(customerFor(ADA)?.vendorId, "cus_A1");
       equal(listCustomers().length, 1);
       equal((await currentPlan(ADA))?.subscriptionId, findSubscriptionByVendorId("stripe", "sub_S1")?.id);
+    });
+  });
+
+  test("a request Stripe answers with 429", () => {
+    const LIMITED = { status: 429, headers: { "retry-after": "0" }, body: { error: { message: "Too many requests" } } };
+
+    test("is sent again twice, then ends with Stripe's error", async () => {
+      const { stripe } = setUp({ "GET /v1/customers/cus_A1": LIMITED });
+      const started = Date.now();
+      const error = await errorOf(() => stripeGet("/v1/customers/cus_A1"));
+
+      equal(error instanceof StripeError, true);
+      equal((error as StripeError).status, 429);
+      equal((error as StripeError).message, "Stripe answered 429: Too many requests");
+      equal(RATE_LIMIT_RETRIES, 2);
+      equal(stripe.calls.length, 1 + RATE_LIMIT_RETRIES);
+      equal(Date.now() - started < 2000, true);
+    });
+
+    test("is answered when a retry gets through, and a POST is sent again with its idempotency key", async () => {
+      const { stripe } = setUp({ "POST /v1/customers": [LIMITED, LIMITED, { body: CUSTOMER }] });
+      const made = await stripePost<{ id: string }>("/v1/customers", { name: "Ada" }, "key_l9");
+
+      equal(made.id, "cus_A1");
+      equal(stripe.calls.map((call) => call.idempotencyKey), ["key_l9", "key_l9", "key_l9"]);
+    });
+
+    test("is not sent again when Stripe answers Stripe-Should-Retry: false", async () => {
+      const { stripe } = setUp({
+        "GET /v1/customers/cus_A1": { ...LIMITED, headers: { "retry-after": "0", "stripe-should-retry": "false" } },
+      });
+
+      equal(((await errorOf(() => stripeGet("/v1/customers/cus_A1"))) as StripeError).status, 429);
+      equal(stripe.calls.length, 1);
+    });
+
+    test("waits as long as Retry-After says, 30 seconds at most, and with none a wait that doubles", () => {
+      const saying = (value: string | null) => respond({ headers: value === null ? {} : { "retry-after": value }, body: {} });
+
+      equal(retryWait(saying("0"), 0), 0);
+      equal(retryWait(saying("2"), 0), 2000);
+      equal(retryWait(saying("86400"), 0), 30000);
+
+      // With no header, or one that is not a number of seconds: half of the
+      // step to the whole step, and the step doubles.
+      equal(retryWait(saying(null), 0, 0), 250);
+      equal(retryWait(saying(null), 0, 1), 500);
+      equal(retryWait(saying(null), 1, 0), 500);
+      equal(retryWait(saying(null), 1, 1), 1000);
+      equal(retryWait(saying("soon"), 0, 0), 250);
+      equal(retryWait(saying("-5"), 0, 0), 250);
+      equal(retryWait(saying(""), 0, 0), 250);
+    });
+  });
+
+  test("a plan changed in Stripe's billing portal", () => {
+    /* The Stripe price of the cheaper plan, which the user switches to in the portal. */
+    const STARTER_PRICE = { ...PRICE, id: "price_STARTER", unit_amount: 1900 };
+
+    test("customer.subscription.updated records the price of the item Stripe bills, not the price the checkout named", async () => {
+      const product = upsertProduct({ name: "Team plan", vendor: "stripe", vendorId: "prod_T1" });
+
+      const business = upsertPrice({
+        productId: product.id,
+        amountCents: 5000,
+        interval: PriceInterval.Month,
+        vendor: "stripe",
+        vendorId: "price_M1",
+      });
+
+      const starter = upsertPrice({
+        productId: product.id,
+        amountCents: 1900,
+        interval: PriceInterval.Month,
+        vendor: "stripe",
+        vendorId: "price_STARTER",
+      });
+
+      // The subscription as the checkout made it, on Business.
+      const bought = { ...SUBSCRIPTION, metadata: { billingPriceId: business.id } };
+
+      // The same subscription after the user chose Starter in the portal.
+      // Stripe keeps the metadata of the checkout.
+      const downgraded = { ...bought, items: { data: [{ price: STARTER_PRICE, quantity: 1 }] } };
+
+      const { changed } = setUp({
+        ...BY_ID,
+        "GET /v1/subscriptions/sub_S1": [{ body: bought }, { body: downgraded }],
+      });
+
+      upsertCustomer({ email: "ada@example.com", userId: ADA, vendor: "stripe", vendorId: "cus_A1" });
+
+      equal(await handleEvent(event("evt_h2_1", "customer.subscription.created", "sub_S1")), true);
+      equal((await currentPlan(ADA))?.priceId, business.id);
+
+      equal(await handleEvent(event("evt_h2_2", "customer.subscription.updated", "sub_S1")), true);
+
+      const plan = await currentPlan(ADA);
+
+      equal(plan?.priceId, starter.id);
+      equal(plan?.amountCents, 1900);
+      equal(findSubscriptionByVendorId("stripe", "sub_S1")?.priceId, starter.id);
+      equal(changed.length, 2);
+    });
+
+    test("a price made in Stripe that billing has no row for is saved and recorded, whatever the metadata names", async () => {
+      const product = upsertProduct({ name: "Team plan", vendor: "stripe", vendorId: "prod_T1" });
+
+      const business = upsertPrice({
+        productId: product.id,
+        amountCents: 5000,
+        interval: PriceInterval.Month,
+        vendor: "stripe",
+        vendorId: "price_M1",
+      });
+
+      setUp({
+        ...BY_ID,
+        "GET /v1/subscriptions/sub_S1": {
+          body: {
+            ...SUBSCRIPTION,
+            metadata: { billingPriceId: business.id },
+            items: { data: [{ price: STARTER_PRICE, quantity: 1 }] },
+          },
+        },
+      });
+
+      upsertCustomer({ email: "ada@example.com", userId: ADA, vendor: "stripe", vendorId: "cus_A1" });
+
+      equal(await handleEvent(event("evt_h2_3", "customer.subscription.updated", "sub_S1")), true);
+
+      const plan = await currentPlan(ADA);
+
+      equal(plan?.amountCents, 1900);
+      equal(plan?.priceId === business.id, false);
+      equal(findPrice(plan?.priceId ?? "").vendorId, "price_STARTER");
+    });
+
+    test("the metadata's price is taken for an item billing has no row for when it charges what the item charges", async () => {
+      const product = upsertProduct({ name: "Team plan" });
+      const own = upsertPrice({ productId: product.id, amountCents: 5000, interval: PriceInterval.Month });
+
+      const { stripe } = setUp({
+        ...BY_ID,
+        "GET /v1/subscriptions/sub_S1": { body: { ...SUBSCRIPTION, metadata: { billingPriceId: own.id } } },
+      });
+
+      upsertCustomer({ email: "ada@example.com", userId: ADA, vendor: "stripe", vendorId: "cus_A1" });
+
+      equal(await handleEvent(event("evt_h2_4", "customer.subscription.created", "sub_S1")), true);
+      equal((await currentPlan(ADA))?.priceId, own.id);
+      equal(listPrices().length, 1);
+      equal(stripe.calls.some((call) => call.path.startsWith("/v1/products")), false);
     });
   });
 
@@ -1385,6 +1595,9 @@ test("billing-stripe", () => {
 
       configure({ secretKey: "sk_test_recorded" }, { fetch: stripe.fetch });
 
+      // Billing's products page functions refuse a request with no user.
+      session.login("019b0000-0000-7000-8000-0000000000a1");
+
       configureBilling({}, {
         authorize: () => true,
         onProductSaved: pushProduct,
@@ -1416,6 +1629,7 @@ test("billing-stripe", () => {
       });
 
       configure({ secretKey: "sk_test_recorded" }, { fetch: stripe.fetch });
+      session.login("019b0000-0000-7000-8000-0000000000a1");
       configureBilling({}, { authorize: () => true, onProductSaved: pushProduct });
 
       const error = await errorOf(() => saveProduct({ name: "Team plan", description: "", features: [], active: true }));

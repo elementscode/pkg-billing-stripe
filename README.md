@@ -165,7 +165,7 @@ its row says "Returns a value".
 | `verifySignature(payload, header, secret, now?)` | Whether a `Stripe-Signature` header signs the payload with the secret, within five minutes of `now`. Returns a value. |
 | `signPayload(payload, secret, at?)` | The `Stripe-Signature` header Stripe would send for a payload, for tests. Returns a value. |
 | `subscriptionStatusOf(word)`, `payoutStatusOf(word)`, `priceIntervalOf(word)`, `currencyOf(word)`, `refundProgressOf(word)` | Billing's member for Stripe's word. Each returns a value. |
-| `StripeNotConfiguredError`, `NoStripeCustomerError`, `StripeNotReadyError`, `StripeError` | The error classes. `StripeNotReadyError` is thrown for a charge that succeeded and has no balance transaction yet, and for a refund that is `pending` or `requires_action`. `StripeError` is a request Stripe refused. |
+| `StripeNotConfiguredError`, `NoStripeCustomerError`, `StripeNotReadyError`, `StripeError` | The error classes. `StripeNotReadyError` is thrown for a charge that succeeded and has no balance transaction yet, and for a refund that is `pending` or `requires_action`. `StripeError` is a request Stripe refused, with Stripe's `status` and message. A request Stripe answers with 429 is sent again 2 times at most, each after the seconds of the answer's `Retry-After` header, 30 at most, or with none after 250 to 500 milliseconds and then 500 to 1000. A 429 after that, or one with `Stripe-Should-Retry: false`, is a `StripeError` with `status` 429. |
 
 `@elements/billing-stripe/templates/stripe-import` exports `<StripeImport>`,
 a button that calls `importNow()` and then lists what it added. Its optional

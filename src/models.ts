@@ -114,13 +114,15 @@ export interface StripePayout {
 /**
  * status is "open" until the buyer finishes, then "complete", and "expired"
  * for a session nobody finished. client_reference_id is the id of the
- * billing customer, as `checkout` sets it.
+ * billing customer, as `checkout` sets it, and metadata.billingCustomerId
+ * is the same id. Only the account's secret key writes metadata.
  */
 export interface StripeCheckoutSession {
   id: string;
   url: string | null;
   status?: string | null;
   client_reference_id?: string | null;
+  metadata?: { [name: string]: string } | null;
   customer: string | null;
   subscription: string | null;
   payment_intent: string | null;

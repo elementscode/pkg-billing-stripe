@@ -176,10 +176,25 @@ export async function savePrice(price: StripePrice): Promise<boolean> {
   return !known;
 }
 
+/* Whether a billing price charges what a Stripe price charges: the same
+   amount, in the same currency, at the same interval. */
+function hasTermsOf(price: Price, billed: StripePrice): boolean {
+  const interval = billed.recurring ? priceIntervalOf(billed.recurring.interval) : null;
+
+  return price.amountCents === billed.unit_amount
+    && price.currency === currencyOf(billed.currency)
+    && price.interval === interval;
+}
+
 /**
  * Writes a Stripe subscription, with its customer and price first when
- * billing has not seen them. A subscription whose metadata names a billing
- * price, as `checkout` sets it, takes that price.
+ * billing has not seen them. Its price is the billing price that has the
+ * Stripe id of the item Stripe bills now, so a plan a user changes in the
+ * billing portal is recorded as the plan they changed to. The metadata
+ * `checkout` set names the price of the day the checkout started, and is
+ * read only for an item whose Stripe price billing has no row for, and
+ * only when the price it names has the item's amount, currency and
+ * interval.
  *
  * @server
  */
@@ -196,7 +211,13 @@ export async function saveSubscription(subscription: StripeSubscription): Promis
   const known = findSubscriptionByVendorId(VENDOR, subscription.id);
   const customer = await customerFor(subscription.customer);
   const item = subscription.items.data[0];
-  let price = priceWithId(subscription.metadata?.billingPriceId);
+  let price = findPriceByVendorId(VENDOR, item.price.id);
+
+  if (!price) {
+    const named = priceWithId(subscription.metadata?.billingPriceId);
+
+    price = named && hasTermsOf(named, item.price) ? named : undefined;
+  }
 
   if (!price) {
     await savePrice(item.price);
@@ -338,13 +359,25 @@ export async function saveInvoiceWithId(invoiceId: string): Promise<void> {
 /* A checkout session names the billing customer it was started for in
    client_reference_id. When that customer has no Stripe id yet, it is given
    the session's, so the subscription that follows is written to the row
-   that has the app's userId. */
+   that has the app's userId.
+
+   A session is tied only when its metadata names the same billing customer.
+   `checkout` writes both with the secret key. A buyer who opens a Stripe
+   Payment Link sets client_reference_id in the link's address and cannot
+   set metadata, so a session from a link, with the id of another person's
+   billing customer in it, ties nothing. */
 function tieCustomer(session: StripeCheckoutSession): void {
   if (!session.customer || findCustomerByVendorId(VENDOR, session.customer)) {
     return;
   }
 
-  const own = customerWithId(session.client_reference_id ?? undefined);
+  const named = session.client_reference_id ?? undefined;
+
+  if (!named || session.metadata?.billingCustomerId !== named) {
+    return;
+  }
+
+  const own = customerWithId(named);
 
   if (own && own.vendorId === null) {
     upsertCustomer({ id: own.id, vendor: VENDOR, vendorId: session.customer });
