@@ -6,7 +6,13 @@ receives Stripe's webhook events and imports an account's history. It stores
 every row through the functions `@elements/billing` exports, with `stripe` as
 the `vendor` of each.
 
-Its page: https://elements.dev/packages/@elements/billing-stripe
+Install [Elements](https://elements.dev), then add this package to your app:
+
+```bash Terminal
+elements install @elements/billing-stripe
+```
+
+Or tell your agent to add `@elements/billing-stripe` to your app.
 
 Install this when you have Stripe keys. Until then, billing's test checkout
 takes the payment.
